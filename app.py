@@ -1,278 +1,313 @@
 from __future__ import annotations
 
-from datetime import date, datetime
-from io import BytesIO
+import json
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="DataSaathi AI", page_icon="🧹", layout="wide")
+from datasathi.core import apply_action, profile_dataset, quality_score
+from datasathi.io import csv_bytes, excel_bytes, pdf_bytes, read_uploaded, report_csv_bytes
 
-st.title("🧹 DataSaathi AI")
-st.caption("Upload your data, review what may need attention, choose what to fix, and export a cleaned file.")
+st.set_page_config(page_title="DataSaathi AI", page_icon="🧹", layout="wide", initial_sidebar_state="expanded")
 
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
+:root { --ink:#172b4d; --muted:#667085; --line:#e6eaf0; --surface:#fff; --accent:#286a5d; }
+html, body, [class*="css"] { font-family:'DM Sans',sans-serif; }
+.stApp { background: #f5f7fa; }
+[data-testid="stSidebar"] { background:#fff; border-right:1px solid #e6eaf0; }
+h1,h2,h3 { font-family:'Manrope',sans-serif!important; color:#172b4d; letter-spacing:-.03em; }
+.hero { background:#fff; border:1px solid var(--line); border-radius:18px; padding:28px 30px; margin:4px 0 20px; }
+.hero-kicker { color:#286a5d; font-weight:700; font-size:12px; letter-spacing:.12em; text-transform:uppercase; }
+.hero-title { font-family:Manrope,sans-serif; font-size:32px; line-height:1.2; font-weight:800; color:#172b4d; margin:7px 0; }
+.hero-copy { color:#667085; font-size:15px; max-width:760px; }
+.metric-card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:17px 18px; min-height:110px; }
+.metric-label { color:#667085; font-size:13px; }
+.metric-value { color:#172b4d; font-size:28px; font-weight:800; font-family:Manrope,sans-serif; margin-top:5px; }
+.pill { display:inline-block; padding:4px 9px; border-radius:99px; font-size:11px; font-weight:700; background:#edf2f7; color:#475467; }
+.issue-card { background:white; border:1px solid #e6eaf0; border-radius:14px; padding:18px; margin:10px 0; }
+.small-note { color:#667085; font-size:12px; }
+div[data-testid="stFileUploader"] { background:white; border:1px dashed #b6c4d2; border-radius:14px; padding:12px; }
+.stButton>button[kind="primary"] { background:#286a5d; border-color:#286a5d; }
+@media (prefers-color-scheme: dark) { .stApp {background:#0d1420;} .hero,.metric-card,.issue-card {background:#141f2d;border-color:#263447;} h1,h2,h3,.hero-title,.metric-value {color:#eef4fb!important;} .hero-copy,.metric-label,.small-note {color:#a7b3c2;} }
+</style>
+""", unsafe_allow_html=True)
 
-def load_data(uploaded_file: Any) -> pd.DataFrame:
-    """Load supported files without changing the source data."""
-    suffix = uploaded_file.name.rsplit(".", 1)[-1].lower()
-    if suffix == "csv":
-        raw = uploaded_file.getvalue()
-        for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
-            try:
-                return pd.read_csv(BytesIO(raw), encoding=encoding, low_memory=False)
-            except UnicodeDecodeError:
-                continue
-        raise ValueError("Could not read the CSV encoding. Please save it as UTF-8 and try again.")
-    if suffix in ("xlsx", "xlsm"):
-        return pd.read_excel(uploaded_file, engine="openpyxl")
-    raise ValueError("Unsupported file type. Please upload a CSV or Excel (.xlsx/.xlsm) file.")
-
-
-def issue(key: str, kind: str, column: str | None, title: str, detail: str,
-          choices: list[str], examples: str = "") -> dict[str, Any]:
-    return {"key": key, "kind": kind, "column": column, "title": title,
-            "detail": detail, "choices": choices, "examples": examples}
-
-
-def analyze(df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Find common quality issues; findings are suggestions, not automatic changes."""
-    findings: list[dict[str, Any]] = []
-    if df.empty:
-        findings.append(issue("empty", "info", None, "No data rows", "The file has column headers but no data rows.", ["Keep as is"]))
-        return findings
-
-    missing_rows = int(df.isna().any(axis=1).sum())
-    if missing_rows:
-        findings.append(issue("missing_rows", "missing_rows", None, "Missing values",
-                              f"{missing_rows:,} rows have at least one blank / missing value.",
-                              ["Keep as is", "Drop rows with any missing values"]))
-
-    duplicates = int(df.duplicated().sum())
-    if duplicates:
-        findings.append(issue("duplicates", "duplicates", None, "Duplicate rows",
-                              f"{duplicates:,} fully duplicated rows were found.",
-                              ["Keep as is", "Remove duplicate rows"]))
-
-    for pos, column in enumerate(df.columns):
-        series = df.iloc[:, pos]
-        label = str(column) if str(column).strip() else f"Unnamed column {pos + 1}"
-        col_key = f"col_{pos}"
-        null_count = int(series.isna().sum())
-        if null_count:
-            findings.append(issue(f"missing_{pos}", "missing", label, f"Missing values in {label}",
-                                  f"{null_count:,} of {len(df):,} values are missing ({null_count / len(df):.1%}).",
-                                  ["Keep as is", "Drop rows missing this value", "Fill with mean", "Fill with median", "Fill with mode", "Fill with a custom value"]))
-        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
-            text = series.dropna().astype(str)
-            whitespace = int((text != text.str.strip()).sum())
-            if whitespace:
-                findings.append(issue(f"whitespace_{pos}", "strip", label, f"Extra spaces in {label}",
-                                      f"{whitespace:,} text values have leading or trailing spaces.",
-                                      ["Keep as is", "Trim leading/trailing spaces"]))
-            unique = text.str.strip().dropna()
-            if len(unique) and unique.str.lower().nunique() < unique.nunique():
-                findings.append(issue(f"case_{pos}", "case", label, f"Inconsistent capitalization in {label}",
-                                      "Some values differ only by letter case (for example, 'North' and 'north').",
-                                      ["Keep as is", "Convert text to lowercase", "Convert text to Title Case"]))
-            numeric = pd.to_numeric(series, errors="coerce")
-            nonblank = series.notna().sum()
-            if nonblank and numeric.notna().sum() / nonblank >= 0.8 and numeric.notna().sum() < nonblank:
-                examples = ", ".join(text[numeric.loc[text.index].isna()].head(3).tolist()) if len(text) else ""
-                findings.append(issue(f"numeric_text_{pos}", "numeric_text", label, f"Possible numbers stored as text in {label}",
-                                      f"{numeric.notna().sum():,} of {nonblank:,} nonblank values can be parsed as numbers.",
-                                      ["Keep as is", "Convert valid values to numbers (unparseable values become blank)"], examples))
-            parsed_dates = pd.to_datetime(series, errors="coerce")
-            if nonblank and parsed_dates.notna().sum() / nonblank >= 0.8 and parsed_dates.notna().sum() < nonblank:
-                findings.append(issue(f"date_text_{pos}", "date_text", label, f"Possible dates stored as text in {label}",
-                                      f"{parsed_dates.notna().sum():,} of {nonblank:,} nonblank values look like dates.",
-                                      ["Keep as is", "Convert valid values to dates (unparseable values become blank)"],
-                                      ", ".join(text.head(3).tolist())))
-        if pd.api.types.is_numeric_dtype(series):
-            values = series.dropna()
-            if len(values) >= 4:
-                q1, q3 = values.quantile([0.25, 0.75])
-                iqr = q3 - q1
-                if iqr > 0:
-                    outliers = int(((values < q1 - 1.5 * iqr) | (values > q3 + 1.5 * iqr)).sum())
-                    if outliers:
-                        findings.append(issue(f"outliers_{pos}", "outliers", label, f"Possible outliers in {label}",
-                                              f"{outliers:,} values fall outside the 1.5×IQR range. These may be valid values.",
-                                              ["Keep as is", "Replace outliers with blank", "Cap outliers at 1.5×IQR limits"]))
-            if values.nunique() == 1:
-                findings.append(issue(f"constant_{pos}", "info", label, f"Constant column: {label}",
-                                      "Every nonblank value in this column is the same.", ["Keep as is"]))
-
-    if not findings:
-        findings.append(issue("clean", "info", None, "No common problems detected",
-                              "The basic quality checks did not find any issues. Review the preview before exporting.", ["Keep as is"]))
-    return findings
+NAV = ["Dashboard", "Upload Dataset", "Data Analysis", "Cleaning Workspace", "Data Preview", "Cleaning History", "Export Data", "About DataSaathi"]
+for key, default in {"page": "Dashboard", "original": None, "cleaned": None, "issues": [], "decisions": {}, "history": [], "undo_stack": [], "source_name": None, "sheet_name": None, "analysis_done": False, "last_report": None}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 
-def apply_choices(source: pd.DataFrame, findings: list[dict[str, Any]], choices: dict[str, str], custom: dict[str, str]) -> pd.DataFrame:
-    result = source.copy()
-    for finding in findings:
-        action = choices.get(finding["key"], "Keep as is")
-        kind, column = finding["kind"], finding["column"]
-        if action == "Keep as is" or kind == "info":
-            continue
-        if kind == "missing_rows" and action == "Drop rows with any missing values":
-            result = result.dropna(how="any")
-        elif kind == "duplicates" and action == "Remove duplicate rows":
-            result = result.drop_duplicates()
-        elif kind == "missing" and column in result.columns:
-            if action == "Drop rows missing this value":
-                result = result.dropna(subset=[column])
-            elif action in ("Fill with mean", "Fill with median", "Fill with mode"):
-                numeric = pd.to_numeric(result[column], errors="coerce")
-                if action == "Fill with mean" and numeric.notna().any():
-                    result[column] = result[column].fillna(numeric.mean())
-                elif action == "Fill with median" and numeric.notna().any():
-                    result[column] = result[column].fillna(numeric.median())
-                elif action == "Fill with mode" and not result[column].mode(dropna=True).empty:
-                    result[column] = result[column].fillna(result[column].mode(dropna=True).iloc[0])
-            elif action == "Fill with a custom value":
-                result[column] = result[column].fillna(custom.get(finding["key"], ""))
-        elif kind == "strip" and column in result.columns and action == "Trim leading/trailing spaces":
-            result[column] = result[column].map(lambda value: value.strip() if isinstance(value, str) else value)
-        elif kind == "case" and column in result.columns:
-            if action == "Convert text to lowercase":
-                result[column] = result[column].map(lambda value: value.lower() if isinstance(value, str) else value)
-            elif action == "Convert text to Title Case":
-                result[column] = result[column].map(lambda value: value.title() if isinstance(value, str) else value)
-        elif kind == "numeric_text" and column in result.columns and action.startswith("Convert"):
-            result[column] = pd.to_numeric(result[column], errors="coerce")
-        elif kind == "date_text" and column in result.columns and action.startswith("Convert"):
-            result[column] = pd.to_datetime(result[column], errors="coerce")
-        elif kind == "outliers" and column in result.columns:
-            values = pd.to_numeric(result[column], errors="coerce")
-            q1, q3 = values.quantile([0.25, 0.75])
-            low, high = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
-            mask = (values < low) | (values > high)
-            if action == "Replace outliers with blank":
-                result.loc[mask, column] = np.nan
-            elif action == "Cap outliers at 1.5×IQR limits":
-                result[column] = values.clip(lower=low, upper=high)
-    return result.reset_index(drop=True)
+def go(page: str) -> None:
+    st.session_state.page = page
 
 
-def csv_bytes(df: pd.DataFrame) -> bytes:
-    return df.to_csv(index=False).encode("utf-8-sig")
+def metric(label: str, value: str, note: str = "") -> None:
+    st.markdown(f'<div class="metric-card"><div class="metric-label">{label}</div><div class="metric-value">{value}</div><div class="small-note">{note}</div></div>', unsafe_allow_html=True)
 
 
-def excel_bytes(df: pd.DataFrame) -> bytes:
-    output = BytesIO()
-    with pd.ExcelWriter(output, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name="Cleaned Data")
-    return output.getvalue()
+def active_df() -> pd.DataFrame | None:
+    return st.session_state.cleaned if st.session_state.cleaned is not None else st.session_state.original
 
 
-def pdf_bytes(df: pd.DataFrame, source_name: str) -> bytes:
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4, landscape
-    from reportlab.pdfgen import canvas
-
-    output = BytesIO()
-    page_width, page_height = landscape(A4)
-    pdf = canvas.Canvas(output, pagesize=(page_width, page_height))
-    margin, top = 32, page_height - 40
-    columns = list(df.columns) or ["(no columns)"]
-    col_chunk_size, rows_per_page = 6, 28
-    total_col_pages = max(1, (len(columns) + col_chunk_size - 1) // col_chunk_size)
-    row_starts = range(0, max(1, len(df)), rows_per_page)
-    for row_start in row_starts:
-        for col_page, col_start in enumerate(range(0, len(columns), col_chunk_size)):
-            shown_cols = columns[col_start:col_start + col_chunk_size]
-            pdf.setFont("Helvetica-Bold", 13)
-            pdf.drawString(margin, top, "DataSaathi AI — Cleaned Data")
-            pdf.setFont("Helvetica", 8)
-            pdf.drawString(margin, top - 15, f"Source: {source_name} | Rows: {len(df):,} | Columns: {len(columns):,} | Column section {col_page + 1}/{total_col_pages}")
-            available_width = page_width - 2 * margin
-            cell_width = available_width / max(1, len(shown_cols))
-            header_y = top - 42
-            pdf.setFillColor(colors.HexColor("#e8eef7"))
-            pdf.rect(margin, header_y - 4, available_width, 18, fill=1, stroke=0)
-            pdf.setFillColor(colors.black)
-            pdf.setFont("Helvetica-Bold", 7)
-            for i, col in enumerate(shown_cols):
-                pdf.drawString(margin + i * cell_width + 3, header_y + 2, str(col)[:28])
-            pdf.setFont("Helvetica", 7)
-            subset = df.iloc[row_start:row_start + rows_per_page]
-            for r, (_, row) in enumerate(subset.iterrows()):
-                y = header_y - 17 - r * 17
-                for i, col in enumerate(shown_cols):
-                    value = row[col]
-                    text = "" if pd.isna(value) else str(value)
-                    # Built-in PDF fonts are Latin-1; replace unsupported glyphs safely.
-                    text = text.encode("latin-1", errors="replace").decode("latin-1")
-                    pdf.drawString(margin + i * cell_width + 3, y, text[:40])
-                if r % 2 == 1:
-                    pdf.setStrokeColor(colors.HexColor("#eeeeee"))
-                    pdf.line(margin, y - 4, page_width - margin, y - 4)
-            pdf.setFont("Helvetica", 7)
-            pdf.drawRightString(page_width - margin, 18, f"Rows {row_start + 1}–{min(row_start + rows_per_page, len(df))} | Page section {col_page + 1}/{total_col_pages}")
-            pdf.showPage()
-    pdf.save()
-    return output.getvalue()
+def make_report() -> dict[str, Any]:
+    original, cleaned = st.session_state.original, active_df()
+    if original is None or cleaned is None:
+        return {}
+    issues = st.session_state.issues
+    history = st.session_state.history
+    severity = {name: sum(i["severity"] == name for i in issues) for name in ["Critical", "High", "Medium", "Low", "Informational"]}
+    resolved = sum(entry.get("status") == "Applied" for entry in history)
+    skipped = sum(entry.get("status") == "Skipped" for entry in history)
+    return {
+        "Dataset overview": {"File": st.session_state.source_name or "Uploaded dataset", "Rows before": len(original), "Rows after": len(cleaned), "Columns before": original.shape[1], "Columns after": cleaned.shape[1]},
+        "Quality scores": {"Initial completeness score": f"{quality_score(original)}/100", "Final completeness score": f"{quality_score(cleaned)}/100", "Calculation": "100 × non-missing cells / all cells; this measures completeness only, not correctness."},
+        "Analysis": {"Issues detected": len(issues), **{f"{key} severity": value for key, value in severity.items()}, "Resolved operations": resolved, "Skipped operations": skipped, "Unreviewed": max(0, len(issues) - len(st.session_state.decisions))},
+        "Changes": {"Cleaning operations": len(history), "Rows removed": max(0, len(original) - len(cleaned)), "Modified cells (logged estimate)": sum(int(e.get("modified_cells", 0)) for e in history)},
+    }
 
 
-uploaded = st.file_uploader("Upload a CSV or Excel file", type=["csv", "xlsx", "xlsm"], help="Your file is processed in this app session and is not sent to an AI service.")
-if uploaded is None:
-    st.info("Start by uploading a CSV or Excel file. The original file will not be changed.")
-    st.stop()
+def reset_current() -> None:
+    st.session_state.original = None
+    st.session_state.cleaned = None
+    st.session_state.issues = []
+    st.session_state.decisions = {}
+    st.session_state.history = []
+    st.session_state.undo_stack = []
+    st.session_state.source_name = None
+    st.session_state.sheet_name = None
+    st.session_state.analysis_done = False
+    st.session_state.last_report = None
 
-try:
-    original = load_data(uploaded)
-except Exception as exc:
-    st.error(f"Could not open this file: {exc}")
-    st.stop()
 
-if original.shape[1] == 0:
-    st.error("This file has no columns to analyse.")
-    st.stop()
+with st.sidebar:
+    st.markdown("## 🧹 DataSaathi AI")
+    st.caption("Your Data. Your Decisions. Cleaner Insights.")
+    st.divider()
+    for item in NAV:
+        if st.button(("●  " if st.session_state.page == item else "   ") + item, key=f"nav_{item}", use_container_width=True):
+            go(item)
+    st.divider()
+    if st.session_state.original is not None:
+        st.caption(f"Current dataset · {st.session_state.source_name}")
+        if st.button("Start new session", use_container_width=True):
+            reset_current()
+            go("Upload Dataset")
+    st.markdown('<div class="small-note">Files are processed in this app session. No external AI API is used.</div>', unsafe_allow_html=True)
 
-st.subheader("Data overview")
-col1, col2, col3 = st.columns(3)
-col1.metric("Rows", f"{len(original):,}")
-col2.metric("Columns", f"{original.shape[1]:,}")
-col3.metric("Missing cells", f"{int(original.isna().sum().sum()):,}")
-with st.expander("Preview uploaded data", expanded=True):
-    st.dataframe(original.head(100), use_container_width=True)
-findings = analyze(original)
-st.subheader(f"Analysis: {len(findings)} finding(s)")
-st.caption("These are automated checks, not guarantees. Outliers or unusual values can be valid—review each suggestion carefully.")
-choices: dict[str, str] = {}
-custom_values: dict[str, str] = {}
-with st.form("cleaning_decisions"):
-    for finding in findings:
-        with st.container(border=True):
-            st.markdown(f"**{finding['title']}**")
-            st.write(finding["detail"])
-            if finding["examples"]:
-                st.caption(f"Examples: {finding['examples']}")
-            selected = st.selectbox("What should DataSaathi do?", finding["choices"], key=f"choice_{finding['key']}")
-            choices[finding["key"]] = selected
-            if selected == "Fill with a custom value":
-                custom_values[finding["key"]] = st.text_input("Value to use for missing cells", key=f"custom_{finding['key']}")
-    submitted = st.form_submit_button("Apply my decisions and preview cleaned data", type="primary")
+page = st.session_state.page
 
-if submitted:
-    cleaned = apply_choices(original, findings, choices, custom_values)
-    st.session_state["cleaned_data"] = cleaned
-    st.session_state["cleaned_source"] = uploaded.name
+if page == "Dashboard":
+    st.markdown('<div class="hero"><div class="hero-kicker">Your workspace</div><div class="hero-title">Your data deserves a careful clean.</div><div class="hero-copy">Find potential data quality issues, decide what should change, and export a cleaned dataset. You stay in control at every step.</div></div>', unsafe_allow_html=True)
+    c1, c2, c3, c4 = st.columns(4)
+    if st.session_state.original is not None:
+        d = active_df(); resolved = sum(e.get("status") == "Applied" for e in st.session_state.history)
+        with c1: metric("Rows in current session", f"{len(d):,}", "Current working dataset")
+        with c2: metric("Potential issues", f"{len(st.session_state.issues):,}", "Rule-based findings")
+        with c3: metric("Applied decisions", f"{resolved:,}", "Explicitly approved operations")
+        with c4: metric("Completeness score", f"{quality_score(d)}", "Out of 100 · completeness only")
+        a, b = st.columns([1, 1])
+        with a:
+            st.subheader("Recent activity")
+            if st.session_state.history:
+                st.dataframe(pd.DataFrame(st.session_state.history).tail(6), use_container_width=True, hide_index=True)
+            else: st.info("No cleaning decisions yet.")
+        with b:
+            st.subheader("Recent sessions")
+            st.caption("Session history exists only while this browser session is active.")
+            st.write(f"**{st.session_state.source_name}** · {len(d):,} rows · {len(st.session_state.history)} operations")
+        if st.button("Continue cleaning", type="primary"): go("Cleaning Workspace"); st.rerun()
+    else:
+        st.info("No dataset in this session yet. Upload a file to begin; dashboard metrics will reflect real session data only.")
+        if st.button("Upload dataset", type="primary"): go("Upload Dataset"); st.rerun()
 
-if "cleaned_data" in st.session_state:
-    cleaned = st.session_state["cleaned_data"]
-    st.subheader("Cleaned data preview")
-    before, after = st.columns(2)
-    before.metric("Original rows", f"{len(original):,}")
-    after.metric("Cleaned rows", f"{len(cleaned):,}")
-    st.dataframe(cleaned.head(100), use_container_width=True)
-    st.markdown("#### Download cleaned file")
-    stem = uploaded.name.rsplit(".", 1)[0]
-    d1, d2, d3 = st.columns(3)
-    d1.download_button("Download CSV", csv_bytes(cleaned), f"{stem}_cleaned.csv", "text/csv", use_container_width=True)
-    d2.download_button("Download Excel", excel_bytes(cleaned), f"{stem}_cleaned.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
-    d3.download_button("Download PDF", pdf_bytes(cleaned, uploaded.name), f"{stem}_cleaned.pdf", "application/pdf", use_container_width=True)
-    st.caption("PDF output is a printable, paginated table. Long cell values are shortened for readability; CSV/Excel preserve full cell values.")
+elif page == "Upload Dataset":
+    st.title("Upload dataset")
+    st.write("Start with a CSV or Excel workbook. Your source data is kept unchanged throughout the cleaning process.")
+    uploaded = st.file_uploader("Drop your file here or browse", type=["csv", "xlsx", "xls"], help="Maximum upload size: 50 MB. Files are held in memory during this session.")
+    if uploaded:
+        st.caption(f"**{uploaded.name}** · {uploaded.size / (1024*1024):.2f} MB")
+        if uploaded.size > 50 * 1024 * 1024:
+            st.error("This file exceeds the 50 MB upload limit.")
+        else:
+            selected_sheet = None
+            if uploaded.name.lower().endswith((".xlsx", ".xls")):
+                try:
+                    import io
+                    book = pd.ExcelFile(io.BytesIO(uploaded.getvalue()))
+                    selected_sheet = st.selectbox("Choose a worksheet", book.sheet_names)
+                except Exception as exc:
+                    st.error(f"Could not inspect this workbook: {exc}")
+            if st.button("Load and preview dataset", type="primary", disabled=uploaded.size > 50 * 1024 * 1024):
+                try:
+                    frame = read_uploaded(uploaded, selected_sheet)
+                    if frame.shape[1] == 0: raise ValueError("The file contains no columns.")
+                    if frame.empty: st.warning("This sheet has column headers but no data rows.")
+                    st.session_state.original = frame.copy(deep=True)
+                    st.session_state.cleaned = None
+                    st.session_state.issues = []
+                    st.session_state.decisions = {}
+                    st.session_state.history = []
+                    st.session_state.undo_stack = []
+                    st.session_state.source_name = uploaded.name
+                    st.session_state.sheet_name = selected_sheet
+                    st.session_state.analysis_done = False
+                    st.success("Dataset loaded. Review the preview before analysis.")
+                except Exception as exc: st.error(f"Could not load this file: {exc}")
+    if st.session_state.original is not None:
+        frame = st.session_state.original
+        st.subheader("Dataset preview")
+        st.caption(f"{len(frame):,} rows · {len(frame.columns):,} columns")
+        st.dataframe(frame.head(100), use_container_width=True, hide_index=True)
+        if st.button("Analyse dataset", type="primary"):
+            with st.spinner("Profiling columns and checking data quality…"):
+                st.session_state.issues = profile_dataset(frame)
+                st.session_state.analysis_done = True
+                st.session_state.cleaned = None
+                st.session_state.decisions = {}
+                st.session_state.history = []
+            go("Data Analysis"); st.rerun()
+
+elif page == "Data Analysis":
+    st.title("Data analysis")
+    original = st.session_state.original
+    if original is None: st.warning("Upload a dataset first."); st.button("Go to upload", on_click=go, args=("Upload Dataset",))
+    elif not st.session_state.analysis_done:
+        st.info("Analysis has not run yet.")
+        if st.button("Analyse dataset", type="primary"):
+            st.session_state.issues = profile_dataset(original); st.session_state.analysis_done = True; st.rerun()
+    else:
+        issues = st.session_state.issues
+        c1,c2,c3,c4 = st.columns(4)
+        with c1: metric("Findings", str(len(issues)), "Potential issues; review needed")
+        with c2: metric("Critical / High", str(sum(i["severity"] in ("Critical","High") for i in issues)), "Severity is a review aid")
+        with c3: metric("Missing cells", f"{int(original.isna().sum().sum()):,}", "Pandas-recognized missing values")
+        with c4: metric("Completeness", f"{quality_score(original)}/100", "Not a correctness score")
+        st.caption("Automated findings are hypotheses. No data has been changed. Statistical outliers and unusual values can be valid.")
+        if not issues: st.success("No issues matched the current rule checks. This does not prove that the dataset is error-free.")
+        for item in issues:
+            with st.expander(f"{item['title']}  ·  {item['severity']}  ·  {item['count']:,} affected ({item['percent']:.1f}%)", expanded=False):
+                st.write(item["explanation"])
+                if item.get("uncertainty"): st.info(item["uncertainty"])
+                if item.get("examples"): st.write("Affected examples"); st.dataframe(pd.DataFrame(item["examples"]), use_container_width=True, hide_index=True)
+                if item["rows"]:
+                    st.caption("Affected row positions (first 20): " + ", ".join(str(original.index.get_loc(i)+1) if i in original.index else str(i) for i in item["rows"][:20]))
+        if st.button("Review findings in cleaning workspace", type="primary"): go("Cleaning Workspace"); st.rerun()
+
+elif page == "Cleaning Workspace":
+    st.title("Cleaning workspace")
+    if st.session_state.original is None: st.warning("Upload and analyse a dataset first.")
+    elif not st.session_state.analysis_done: st.warning("Run analysis before configuring cleaning actions.")
+    else:
+        issues = st.session_state.issues
+        reviewed = len(st.session_state.decisions)
+        approved = sum(v.get("action") not in ("Skip", "") for v in st.session_state.decisions.values())
+        resolved = sum(e.get("status") == "Applied" for e in st.session_state.history)
+        skipped = sum(v.get("action") == "Skip" for v in st.session_state.decisions.values())
+        remaining = max(0, len(issues) - reviewed)
+        cols = st.columns(6)
+        for col, label, value in zip(cols, ["Detected","Reviewed","Approved","Resolved","Skipped","Remaining"],[len(issues),reviewed,approved,resolved,skipped,remaining]):
+            with col: metric(label, str(value))
+        st.progress(1 if not issues else min(reviewed / len(issues), 1.0), text="Review progress")
+        st.caption("Choose an action for each finding. Changes are applied only after you click Apply approved decisions; the original remains available.")
+        for item in issues:
+            with st.expander(f"{item['title']} · {item['severity']} · {item['count']} rows", expanded=False):
+                st.write(item["explanation"])
+                if item.get("uncertainty"): st.info(item["uncertainty"])
+                action = st.selectbox("Decision", ["Leave unchanged"] + item["actions"], key=f"action_{item['id']}")
+                custom = st.text_input("Custom fill value", key=f"custom_{item['id']}") if action == "Enter custom value" else ""
+                st.session_state.decisions[item["id"]] = {"action": "Skip" if action == "Leave unchanged" else action, "custom": custom}
+                if item["rows"]:
+                    if st.checkbox("Review affected rows", key=f"review_{item['id']}"):
+                        safe_rows = [idx for idx in item["rows"] if idx in st.session_state.original.index]
+                        st.dataframe(st.session_state.original.loc[safe_rows].head(100), use_container_width=True)
+        if st.button("Apply approved decisions", type="primary", disabled=not any(v.get("action") not in ("Skip", "") for v in st.session_state.decisions.values())):
+            working = st.session_state.original.copy(deep=True)
+            # Apply actions to an independent working copy; save one checkpoint for the whole batch.
+            st.session_state.undo_stack.append(working.copy(deep=True))
+            log = []
+            for item in issues:
+                decision = st.session_state.decisions.get(item["id"], {"action":"Skip", "custom":""})
+                action = decision.get("action", "Skip")
+                if action == "Skip":
+                    log.append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"issue":item["title"],"column":item.get("column") or "—","action":"Skip","affected_records":item["count"],"modified_cells":0,"status":"Skipped"})
+                    continue
+                try:
+                    working, changed = apply_action(working, item, action, decision.get("custom", ""))
+                    log.append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"issue":item["title"],"column":item.get("column") or "—","action":action,"affected_records":item["count"],"modified_cells":changed,"status":"Applied"})
+                except Exception as exc:
+                    log.append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"issue":item["title"],"column":item.get("column") or "—","action":action,"affected_records":item["count"],"modified_cells":0,"status":f"Failed: {exc}"})
+            st.session_state.cleaned = working
+            st.session_state.history.extend(log)
+            st.success("Approved decisions processed. Review the before/after preview before export.")
+            st.rerun()
+        if st.session_state.undo_stack and st.button("Undo last applied batch"):
+            st.session_state.cleaned = st.session_state.undo_stack.pop()
+            st.session_state.history.append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"issue":"Batch operation","column":"—","action":"Undo last batch","affected_records":0,"modified_cells":0,"status":"Undone"})
+            st.rerun()
+        if st.button("Restart from original data"):
+            st.session_state.cleaned = None; st.session_state.history = []; st.session_state.undo_stack = []; st.session_state.decisions = {}; st.rerun()
+
+elif page == "Data Preview":
+    st.title("Before and after")
+    original, cleaned = st.session_state.original, active_df()
+    if original is None or cleaned is None: st.info("Upload a dataset to view its preview.")
+    else:
+        changed_cells = sum(int(e.get("modified_cells",0)) for e in st.session_state.history if e.get("status") == "Applied")
+        cols = st.columns(5)
+        vals = [("Rows before",len(original)),("Rows after",len(cleaned)),("Columns before",original.shape[1]),("Columns after",cleaned.shape[1]),("Completeness",f"{quality_score(original)} → {quality_score(cleaned)}")]
+        for col,(label,value) in zip(cols,vals):
+            with col: metric(label, f"{value:,}" if isinstance(value,int) else value)
+        st.caption(f"Logged modified cells: {changed_cells:,} · Rows removed: {max(0,len(original)-len(cleaned)):,}. Counts are estimates where transformations overlap.")
+        tab1,tab2,tab3 = st.tabs(["Original data","Cleaned data","Comparison"])
+        with tab1: st.dataframe(original.head(500),use_container_width=True,hide_index=True)
+        with tab2: st.dataframe(cleaned.head(500),use_container_width=True,hide_index=True)
+        with tab3:
+            comparison = pd.DataFrame({"Original missing":original.isna().sum(),"Cleaned missing":cleaned.isna().sum().reindex(original.columns,fill_value=0),"Original unique":original.nunique(dropna=True),"Cleaned unique":cleaned.nunique(dropna=True)})
+            st.dataframe(comparison,use_container_width=True)
+            st.caption("Row-level diffs can be complicated by removed rows, type conversions, and multiple sequential decisions; inspect the original and cleaned tabs for specific values.")
+
+elif page == "Cleaning History":
+    st.title("Cleaning history")
+    st.caption("Audit log is kept for this in-session workspace only and disappears when the session is cleared.")
+    if not st.session_state.history: st.info("No cleaning operations have been recorded.")
+    else: st.dataframe(pd.DataFrame(st.session_state.history),use_container_width=True,hide_index=True)
+    if st.session_state.undo_stack and st.button("Undo latest batch", type="secondary"):
+        st.session_state.cleaned = st.session_state.undo_stack.pop()
+        st.session_state.history.append({"time":datetime.now().strftime("%Y-%m-%d %H:%M:%S"),"issue":"Batch operation","column":"—","action":"Undo last batch","affected_records":0,"modified_cells":0,"status":"Undone"})
+        st.rerun()
+
+elif page == "Export Data":
+    st.title("Export data")
+    frame = active_df()
+    if frame is None: st.info("Upload and clean a dataset before exporting.")
+    else:
+        report = make_report()
+        st.subheader("Export cleaned dataset")
+        fmt = st.radio("Choose format",["CSV","Excel (.xlsx)","PDF"],horizontal=True)
+        try:
+            stem = (st.session_state.source_name or "dataset").rsplit(".",1)[0]
+            if fmt == "CSV": payload,name,mime=csv_bytes(frame),f"{stem}_cleaned.csv","text/csv"
+            elif fmt.startswith("Excel"): payload,name,mime=excel_bytes(frame),f"{stem}_cleaned.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            else: payload,name,mime=pdf_bytes(frame,report),f"{stem}_cleaned.pdf","application/pdf"
+            st.download_button(f"Download {fmt}",payload,name,mime,type="primary")
+            if fmt == "PDF": st.caption("PDF includes the report and up to 5,000 data rows; datasets with more than 12 columns omit the table for readability. CSV/Excel preserve full dataset values.")
+            st.subheader("Cleaning report")
+            st.json(report,expanded=True)
+            st.download_button("Download report (CSV)",report_csv_bytes(report),f"{stem}_quality_report.csv","text/csv")
+        except Exception as exc: st.error(f"Export failed: {exc}")
+
+elif page == "About DataSaathi":
+    st.title("About DataSaathi AI")
+    st.markdown('<div class="hero"><div class="hero-kicker">Your Data. Your Decisions. Cleaner Insights.</div><div class="hero-title">A transparent assistant for data quality.</div><div class="hero-copy">DataSaathi uses explainable, rule-based checks to highlight potential issues. It does not connect to a generative AI model today. You review every finding and approve every change.</div></div>',unsafe_allow_html=True)
+    st.subheader("Privacy and data handling")
+    st.write("Uploaded files are processed by the Python app in memory during the active Streamlit session. The app does not intentionally write source files to disk or send them to an external AI API. A public deployment still depends on its host's session, logging, backup, and infrastructure policies. Do not upload sensitive or regulated data to an untrusted deployment.")
+    st.subheader("How the score works")
+    st.write("Completeness score = 100 × non-missing cells ÷ all cells, rounded to the nearest whole number. It is not a measure of validity, accuracy, uniqueness, or business correctness. A high score does not mean data is perfect.")
+    st.subheader("Current analysis scope")
+    st.write("Checks include missing/empty values, empty rows and columns, full duplicate rows, repeated ID-like values, text whitespace and capitalization, likely numeric/date text, currency symbols, simple email/phone format checks, constant/all-zero values, and IQR outliers. Rules are heuristics and require human review.")

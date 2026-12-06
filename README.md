@@ -1,41 +1,59 @@
-# DataSaathi AI 🧹
+# DataSaathi AI
 
-An interactive data-cleaning assistant for CSV and Excel files. It profiles common data-quality issues, asks you what to do for each finding, previews the result, and exports cleaned data as CSV, Excel, or PDF.
+**Your Data. Your Decisions. Cleaner Insights.**
+
+DataSaathi AI is a browser-based, in-session data-cleaning assistant. Upload CSV or Excel data, review rule-based quality findings, choose actions, preview changes, and export CSV, Excel, or PDF. The application does not currently use a generative AI model; checks are transparent heuristics and never change data during analysis.
 
 ## Run locally
 
-Requires Python 3.10 or newer.
+Python 3.10+ recommended.
 
 ```bash
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows: .venv\\Scripts\\activate
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Open the local URL shown by Streamlit, then upload a `.csv`, `.xlsx`, or `.xlsm` file.
+Open the local Streamlit address in your browser. Upload limit is 50 MB.
 
-## What it checks
+## Workflow
 
-- Missing values, including affected rows and per-column counts
-- Exact duplicate rows
-- Leading/trailing whitespace and capitalization differences in text columns
-- Numeric or date-like values stored as text
-- Numeric outliers using the 1.5×IQR rule
-- Constant numeric columns
+1. Upload `.csv`, `.xlsx`, or legacy `.xls`; choose a sheet for Excel.
+2. Preview the source and click **Analyse dataset**.
+3. Review findings in Data Analysis; examples and affected rows are available.
+4. Select actions in Cleaning Workspace. Nothing is applied until approval.
+5. Inspect original and cleaned data, undo the last batch, or restart from the unchanged original.
+6. Export a cleaned dataset and a separate data quality report.
 
-Each finding includes a suggested action. Nothing is changed until you select your choices and submit them. You can keep every value unchanged. Always review the data and the suggestions: automated checks can flag legitimate values, and this MVP does not infer business-specific rules.
+## Checks
 
-## Export formats
+Missing/empty values, wholly empty rows and columns, exact duplicate rows, repeated ID-like values, whitespace, capitalization, similar category labels, likely numeric/date text, currency symbols, simple email/phone pattern checks, numeric constant/all-zero columns, and IQR outliers. Some detectors are heuristics; findings include uncertainty notes where appropriate. No automatic category replacement or destructive action is made on upload.
 
-- **CSV** and **Excel** preserve the cleaned values.
-- **PDF** is a paginated, printable table. Long cell values are shortened to fit; the PDF uses standard fonts and may replace unsupported glyphs. Prefer CSV or Excel when you need an exact machine-readable copy.
+## Quality score
 
-## Privacy
+The score is **completeness only**: `100 × non-missing cells / all cells`, rounded to an integer. It does not measure accuracy, validity, uniqueness, or business correctness. Zero-cell datasets score 0. A high score does not mean the data is perfect.
 
-The app currently performs analysis locally in the Streamlit process and does not call an external AI service. Uploaded files are not intentionally saved by the app. If you deploy it publicly, configure deployment access and storage policies appropriately; this MVP is not designed for confidential or regulated data.
+## Export limitations
 
-## Current scope
+- CSV is UTF-8 with BOM for broad spreadsheet compatibility.
+- Excel is `.xlsx`, with frozen header, filters, and readable column widths.
+- PDF includes a quality summary and up to 5,000 rows; tables with more than 12 columns are omitted for readability. Use CSV/Excel for full, machine-readable data.
+- Legacy `.xls` reading uses `xlrd`; workbook macros, formulas, and original formatting are not preserved in the exported dataset.
 
-This is the first version: rule-based profiling and user-approved cleaning. “AI” in the project name describes the assistant experience; no generative AI model is connected yet. Additional checks, undo/audit history, larger-file support, and optional AI guidance can be added later.
+## Privacy and deployment
+
+Files are held in Streamlit session memory and are not intentionally saved by the app or sent to external AI services. Public deployment behavior also depends on the hosting provider's infrastructure, logs, backups, and session settings. Avoid uploading confidential, personal, or regulated data to an untrusted deployment. This MVP has a 50 MB UI upload limit and is not designed as an enterprise security boundary.
+
+## Tests
+
+```bash
+pytest -q
+```
+
+The tests cover detection without mutation, approved transformations, duplicate removal, completeness scoring, CSV parsing, and Excel export.
+
+## Deploy
+
+A simple public deployment can use Streamlit Community Cloud: connect this repository, set `app.py` as the entry point, and install packages from `requirements.txt`. Check the host's current privacy and resource limits before publishing. The repository is ready for that deployment flow; no deployment has been performed automatically.
