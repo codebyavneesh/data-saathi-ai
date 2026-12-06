@@ -1,28 +1,40 @@
 from __future__ import annotations
 
-from io import BytesIO
-from datetime import date, datetime
+import csv
+from io import BytesIO, StringIO
 from typing import Any
 
 import pandas as pd
 
 
+def _decode_csv(raw: bytes) -> tuple[str, str]:
+    candidates = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+    for encoding in candidates:
+        try:
+            return raw.decode(encoding), encoding
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("Could not decode this CSV. Please save it with a supported text encoding.")
+
+
 def read_uploaded(uploaded: Any, sheet_name: str | None = None) -> pd.DataFrame:
+    """Read an analysis/export copy. CSV values stay strings; original bytes are kept separately by the app."""
     name = uploaded.name.lower()
     raw = uploaded.getvalue()
     if not raw:
         raise ValueError("The uploaded file is empty.")
     if name.endswith(".csv"):
-        last_error = None
-        for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
-            try:
-                frame = pd.read_csv(BytesIO(raw), encoding=encoding, low_memory=False)
-                if len(frame.columns) == 0:
-                    raise ValueError("No columns were found in this CSV.")
-                return frame
-            except UnicodeDecodeError as exc:
-                last_error = exc
-        raise ValueError(f"Could not decode this CSV: {last_error}")
+        text, encoding = _decode_csv(raw)
+        try:
+            frame = pd.read_csv(BytesIO(raw), encoding=encoding, dtype=str, keep_default_na=False,
+                                na_filter=False, skip_blank_lines=False, low_memory=False)
+        except Exception as exc:
+            raise ValueError(f"Could not parse this CSV: {exc}") from exc
+        if len(frame.columns) == 0:
+            raise ValueError("No columns were found in this CSV.")
+        # Pandas represents a physically blank record as NaN even with NA parsing disabled.
+        frame = frame.fillna("").astype(str)
+        return frame
     if name.endswith((".xlsx", ".xls")):
         engine = "openpyxl" if name.endswith(".xlsx") else "xlrd"
         try:
@@ -30,7 +42,8 @@ def read_uploaded(uploaded: Any, sheet_name: str | None = None) -> pd.DataFrame:
             selected = sheet_name or book.sheet_names[0]
             if selected not in book.sheet_names:
                 raise ValueError("Select a valid worksheet.")
-            return pd.read_excel(book, sheet_name=selected)
+            frame = pd.read_excel(book, sheet_name=selected, dtype=object)
+            return frame.map(lambda value: "" if pd.isna(value) else str(value))
         except ImportError as exc:
             if name.endswith(".xls"):
                 raise ValueError("Legacy .xls support needs xlrd. Please install requirements or save as .xlsx.") from exc
@@ -38,8 +51,57 @@ def read_uploaded(uploaded: Any, sheet_name: str | None = None) -> pd.DataFrame:
     raise ValueError("Unsupported file. Upload CSV, .xlsx, or .xls.")
 
 
+def parsed_copy(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Build a disposable detection copy; do not use it as the source for cleaning/export."""
+    parsed = raw_df.copy(deep=True)
+    missing_tokens = {"", "na", "n/a", "nan", "none", "null"}
+    for column in parsed.columns:
+        values = parsed[column].astype("string")
+        parsed[column] = parsed[column].mask(values.str.strip().str.casefold().isin(missing_tokens), pd.NA)
+        nonmissing = parsed[column].dropna()
+        if nonmissing.empty:
+            continue
+        numeric = pd.to_numeric(nonmissing, errors="coerce")
+        if numeric.notna().all():
+            converted = pd.to_numeric(parsed[column], errors="coerce")
+            parsed[column] = converted
+            continue
+        try:
+            dates = pd.to_datetime(nonmissing, errors="coerce", format="mixed")
+            if dates.notna().all():
+                parsed[column] = pd.to_datetime(parsed[column], errors="coerce", format="mixed")
+        except (ValueError, TypeError):
+            pass
+    return parsed
+
+
 def csv_bytes(df: pd.DataFrame) -> bytes:
-    return df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
+    return df.to_csv(index=False, encoding="utf-8-sig", lineterminator="\n").encode("utf-8-sig")
+
+
+def export_csv(raw_bytes: bytes | None, original: pd.DataFrame | None, cleaned: pd.DataFrame,
+               source_name: str | None = None) -> bytes:
+    """Return exact source bytes for a no-op CSV; otherwise serialize the raw-string working copy."""
+    is_csv = bool(source_name and source_name.lower().endswith(".csv"))
+    if is_csv and raw_bytes is not None and original is not None and cleaned.equals(original):
+        return raw_bytes
+    if is_csv and raw_bytes is not None:
+        text, encoding = _decode_csv(raw_bytes)
+        line_ending = "\r\n" if "\r\n" in text else ("\r" if "\r" in text and "\n" not in text else "\n")
+        try:
+            dialect = csv.Sniffer().sniff(text[:8192], delimiters=",\t;|")
+            separator, quotechar, quoting, escapechar = dialect.delimiter, dialect.quotechar, dialect.quoting, dialect.escapechar
+        except csv.Error:
+            separator, quotechar, quoting, escapechar = ",", '"', csv.QUOTE_MINIMAL, None
+        output = StringIO(newline="")
+        cleaned.to_csv(output, index=False, sep=separator, quotechar=quotechar, quoting=quoting,
+                       escapechar=escapechar, lineterminator=line_ending)
+        content = output.getvalue()
+        # Preserve a UTF-8 BOM when the source used one; otherwise retain decoded encoding.
+        if raw_bytes.startswith(b"\xef\xbb\xbf") and encoding == "utf-8-sig":
+            return content.encode("utf-8-sig")
+        return content.encode(encoding)
+    return csv_bytes(cleaned)
 
 
 def excel_bytes(df: pd.DataFrame) -> bytes:
@@ -70,7 +132,7 @@ def pdf_bytes(df: pd.DataFrame, report: dict[str, Any], max_rows: int = 5000) ->
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4, landscape
     from reportlab.lib.styles import getSampleStyleSheet
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
     from reportlab.lib.units import mm
     output = BytesIO()
     doc = SimpleDocTemplate(output, pagesize=landscape(A4), rightMargin=12*mm, leftMargin=12*mm, topMargin=12*mm, bottomMargin=12*mm)

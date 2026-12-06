@@ -9,7 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from datasathi.core import apply_action, profile_dataset, quality_score
-from datasathi.io import csv_bytes, excel_bytes, pdf_bytes, read_uploaded, report_csv_bytes
+from datasathi.io import csv_bytes, export_csv, excel_bytes, parsed_copy, pdf_bytes, read_uploaded, report_csv_bytes
 
 st.set_page_config(page_title="DataSaathi AI", page_icon="🧹", layout="wide", initial_sidebar_state="expanded")
 
@@ -38,7 +38,7 @@ div[data-testid="stFileUploader"] { background:white; border:1px dashed #b6c4d2;
 """, unsafe_allow_html=True)
 
 NAV = ["Dashboard", "Upload Dataset", "Data Analysis", "Cleaning Workspace", "Data Preview", "Cleaning History", "Export Data", "About DataSaathi"]
-for key, default in {"page": "Dashboard", "original": None, "cleaned": None, "issues": [], "decisions": {}, "history": [], "undo_stack": [], "source_name": None, "sheet_name": None, "analysis_done": False, "last_report": None}.items():
+for key, default in {"page": "Dashboard", "original": None, "cleaned": None, "original_bytes": None, "issues": [], "decisions": {}, "history": [], "undo_stack": [], "source_name": None, "sheet_name": None, "analysis_done": False, "last_report": None}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -75,6 +75,7 @@ def make_report() -> dict[str, Any]:
 def reset_current() -> None:
     st.session_state.original = None
     st.session_state.cleaned = None
+    st.session_state.original_bytes = None
     st.session_state.issues = []
     st.session_state.decisions = {}
     st.session_state.history = []
@@ -150,6 +151,7 @@ elif page == "Upload Dataset":
                     if frame.empty: st.warning("This sheet has column headers but no data rows.")
                     st.session_state.original = frame.copy(deep=True)
                     st.session_state.cleaned = None
+                    st.session_state.original_bytes = uploaded.getvalue()
                     st.session_state.issues = []
                     st.session_state.decisions = {}
                     st.session_state.history = []
@@ -164,9 +166,10 @@ elif page == "Upload Dataset":
         st.subheader("Dataset preview")
         st.caption(f"{len(frame):,} rows · {len(frame.columns):,} columns")
         st.dataframe(frame.head(100), use_container_width=True, hide_index=True)
+        st.info("No data has been changed. Analysis is read-only until you explicitly apply a decision.")
         if st.button("Analyse dataset", type="primary"):
             with st.spinner("Profiling columns and checking data quality…"):
-                st.session_state.issues = profile_dataset(frame)
+                st.session_state.issues = profile_dataset(parsed_copy(frame))
                 st.session_state.analysis_done = True
                 st.session_state.cleaned = None
                 st.session_state.decisions = {}
@@ -180,14 +183,14 @@ elif page == "Data Analysis":
     elif not st.session_state.analysis_done:
         st.info("Analysis has not run yet.")
         if st.button("Analyse dataset", type="primary"):
-            st.session_state.issues = profile_dataset(original); st.session_state.analysis_done = True; st.rerun()
+            st.session_state.issues = profile_dataset(parsed_copy(original)); st.session_state.analysis_done = True; st.rerun()
     else:
         issues = st.session_state.issues
         c1,c2,c3,c4 = st.columns(4)
         with c1: metric("Findings", str(len(issues)), "Potential issues; review needed")
         with c2: metric("Critical / High", str(sum(i["severity"] in ("Critical","High") for i in issues)), "Severity is a review aid")
-        with c3: metric("Missing cells", f"{int(original.isna().sum().sum()):,}", "Pandas-recognized missing values")
-        with c4: metric("Completeness", f"{quality_score(original)}/100", "Not a correctness score")
+        with c3: metric("Missing cells", f"{int(parsed_copy(original).isna().sum().sum()):,}", "Detection copy only")
+        with c4: metric("Completeness", f"{quality_score(parsed_copy(original))}/100", "Not a correctness score")
         st.caption("Automated findings are hypotheses. No data has been changed. Statistical outliers and unusual values can be valid.")
         if not issues: st.success("No issues matched the current rule checks. This does not prove that the dataset is error-free.")
         for item in issues:
@@ -222,13 +225,11 @@ elif page == "Cleaning Workspace":
                 action = st.selectbox("Decision", ["Leave unchanged"] + item["actions"], key=f"action_{item['id']}")
                 custom = st.text_input("Custom fill value", key=f"custom_{item['id']}") if action == "Enter custom value" else ""
                 st.session_state.decisions[item["id"]] = {"action": "Skip" if action == "Leave unchanged" else action, "custom": custom}
-                if item["rows"]:
-                    if st.checkbox("Review affected rows", key=f"review_{item['id']}"):
-                        safe_rows = [idx for idx in item["rows"] if idx in st.session_state.original.index]
-                        st.dataframe(st.session_state.original.loc[safe_rows].head(100), use_container_width=True)
+                if item["rows"] and st.checkbox("Review affected rows", key=f"review_{item['id']}"):
+                    safe_rows = [idx for idx in item["rows"] if idx in st.session_state.original.index]
+                    st.dataframe(st.session_state.original.loc[safe_rows].head(100), use_container_width=True)
         if st.button("Apply approved decisions", type="primary", disabled=not any(v.get("action") not in ("Skip", "") for v in st.session_state.decisions.values())):
             working = st.session_state.original.copy(deep=True)
-            # Apply actions to an independent working copy; save one checkpoint for the whole batch.
             st.session_state.undo_stack.append(working.copy(deep=True))
             log = []
             for item in issues:
@@ -260,15 +261,15 @@ elif page == "Data Preview":
     else:
         changed_cells = sum(int(e.get("modified_cells",0)) for e in st.session_state.history if e.get("status") == "Applied")
         cols = st.columns(5)
-        vals = [("Rows before",len(original)),("Rows after",len(cleaned)),("Columns before",original.shape[1]),("Columns after",cleaned.shape[1]),("Completeness",f"{quality_score(original)} → {quality_score(cleaned)}")]
+        vals = [("Rows before",len(original)),("Rows after",len(cleaned)),("Columns before",original.shape[1]),("Columns after",cleaned.shape[1]),("Completeness",f"{quality_score(parsed_copy(original))} → {quality_score(parsed_copy(cleaned))}")]
         for col,(label,value) in zip(cols,vals):
             with col: metric(label, f"{value:,}" if isinstance(value,int) else value)
-        st.caption(f"Logged modified cells: {changed_cells:,} · Rows removed: {max(0,len(original)-len(cleaned)):,}. Counts are estimates where transformations overlap.")
+        st.caption(f"Logged modified cells: {changed_cells:,} · Rows removed: {max(0,len(original)-len(cleaned)):,}.")
         tab1,tab2,tab3 = st.tabs(["Original data","Cleaned data","Comparison"])
         with tab1: st.dataframe(original.head(500),use_container_width=True,hide_index=True)
         with tab2: st.dataframe(cleaned.head(500),use_container_width=True,hide_index=True)
         with tab3:
-            comparison = pd.DataFrame({"Original missing":original.isna().sum(),"Cleaned missing":cleaned.isna().sum().reindex(original.columns,fill_value=0),"Original unique":original.nunique(dropna=True),"Cleaned unique":cleaned.nunique(dropna=True)})
+            comparison = pd.DataFrame({"Original missing":parsed_copy(original).isna().sum(),"Cleaned missing":parsed_copy(cleaned).isna().sum().reindex(original.columns,fill_value=0),"Original unique":original.nunique(dropna=True),"Cleaned unique":cleaned.nunique(dropna=True)})
             st.dataframe(comparison,use_container_width=True)
             st.caption("Row-level diffs can be complicated by removed rows, type conversions, and multiple sequential decisions; inspect the original and cleaned tabs for specific values.")
 
@@ -292,11 +293,28 @@ elif page == "Export Data":
         fmt = st.radio("Choose format",["CSV","Excel (.xlsx)","PDF"],horizontal=True)
         try:
             stem = (st.session_state.source_name or "dataset").rsplit(".",1)[0]
-            if fmt == "CSV": payload,name,mime=csv_bytes(frame),f"{stem}_cleaned.csv","text/csv"
+            if fmt == "CSV": payload,name,mime=export_csv(st.session_state.original_bytes,st.session_state.original,frame,st.session_state.source_name),f"{stem}_cleaned.csv","text/csv"
             elif fmt.startswith("Excel"): payload,name,mime=excel_bytes(frame),f"{stem}_cleaned.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             else: payload,name,mime=pdf_bytes(frame,report),f"{stem}_cleaned.pdf","application/pdf"
             st.download_button(f"Download {fmt}",payload,name,mime,type="primary")
             if fmt == "PDF": st.caption("PDF includes the report and up to 5,000 data rows; datasets with more than 12 columns omit the table for readability. CSV/Excel preserve full dataset values.")
+            st.subheader("Before / after summary")
+            common_rows = st.session_state.original.index.intersection(frame.index)
+            common_cols = st.session_state.original.columns.intersection(frame.columns)
+            cells_changed = 0
+            for row in common_rows:
+                for col in common_cols:
+                    left, right = st.session_state.original.at[row,col], frame.at[row,col]
+                    if pd.isna(left) != pd.isna(right) or (pd.notna(left) and str(left) != str(right)):
+                        cells_changed += 1
+            removed_rows = max(0, len(st.session_state.original) - len(frame))
+            summary = pd.DataFrame([{"Metric":"Rows before","Value":len(st.session_state.original)}, {"Metric":"Rows after","Value":len(frame)}, {"Metric":"Columns before","Value":st.session_state.original.shape[1]}, {"Metric":"Columns after","Value":frame.shape[1]}, {"Metric":"Cells changed (retained rows)","Value":cells_changed}, {"Metric":"Rows removed","Value":removed_rows}])
+            st.dataframe(summary,use_container_width=True,hide_index=True)
+            st.caption("Changes by approved decision")
+            if st.session_state.history:
+                st.dataframe(pd.DataFrame(st.session_state.history),use_container_width=True,hide_index=True)
+            else:
+                st.info("No decisions have been applied. For CSV uploads, the exported download is the original byte-for-byte file.")
             st.subheader("Cleaning report")
             st.json(report,expanded=True)
             st.download_button("Download report (CSV)",report_csv_bytes(report),f"{stem}_quality_report.csv","text/csv")
