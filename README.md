@@ -2,58 +2,48 @@
 
 **Your Data. Your Decisions. Cleaner Insights.**
 
-DataSaathi AI is a browser-based, in-session data-cleaning assistant. Upload CSV or Excel data, review rule-based quality findings, choose actions, preview changes, and export CSV, Excel, or PDF. The application does not currently use a generative AI model; checks are transparent heuristics and never change data during analysis.
+A Streamlit/Pandas data cleaning assistant. Upload CSV/Excel files as raw strings, inspect rule-based findings, explicitly approve selected transformations, compare the working copy, and export. It does not call a paid or external AI API, and it does not auto-clean on analysis.
 
-## Run locally
+## Run on Windows or macOS/Linux
 
-Python 3.10+ recommended.
+Python 3.10+:
 
 ```bash
 python -m venv .venv
-# Windows: .venv\\Scripts\\activate
+# Windows PowerShell: .venv\\Scripts\\Activate.ps1
+# Windows cmd: .venv\\Scripts\\activate.bat
 # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Open the local Streamlit address in your browser. Upload limit is 50 MB.
+## Workflow and safety
 
-## Workflow
+1. Upload `.csv`, `.xlsx`, or `.xls` (50 MB UI limit); select an Excel worksheet.
+2. CSV cells are loaded as strings with Pandas NA inference disabled. Original bytes are retained in session memory.
+3. Analysis does not modify the source. Missing tokens such as `-`, `?`, `na`, `N/A`, `null`, `none`, and `nan` are surfaced as separate candidates per column; they are not normalized unless approved.
+4. Review affected values/examples and select actions. Only approved affected cells/rows are modified in a working copy. The uploaded source stays unchanged.
+5. A CSV export with no applied decisions returns the exact uploaded bytes. After a decision, CSV export preserves the delimiter, line endings, and encoding where possible; CSV quoting may be regenerated.
+6. Export shows before/after rows, columns, changed cells, removed rows, and operation history.
 
-1. Upload `.csv`, `.xlsx`, or legacy `.xls`; choose a sheet for Excel.
-2. Preview the source and click **Analyse dataset**.
-3. Review findings in Data Analysis; examples and affected rows are available.
-4. Select actions in Cleaning Workspace. Nothing is applied until approval.
-5. Inspect original and cleaned data, undo the last batch, or restart from the unchanged original.
-6. Export a cleaned dataset and a separate data quality report.
+## Detection
 
-## Checks
+- Blank rows/cells, candidate missing tokens, exact duplicate rows ignoring common index columns.
+- Repeated and conflicting identifier rows (conflicting records do not offer blind deletion).
+- Recognized date formats (`YYYY-MM-DD`, `DD/MM/YYYY`, `DD-Mon-YY`, `Month DD, YYYY`, `MM-DD-YYYY`), impossible dates, and optional cross-column order/delivery validation.
+- Currency and text-numeric patterns; suspicious numeric entries; configurable age/quantity/amount thresholds.
+- Optional quantity × unit price comparison, whitespace, minority capitalization variants, low-cardinality category similarity, encoding noise, email/phone format checks, constant columns, and IQR outliers.
 
-Missing/empty values, wholly empty rows and columns, exact duplicate rows, repeated ID-like values, whitespace, capitalization, similar category labels, likely numeric/date text, currency symbols, simple email/phone pattern checks, numeric constant/all-zero columns, and IQR outliers. Some detectors are heuristics; findings include uncertainty notes where appropriate. No automatic category replacement or destructive action is made on upload.
+All detections are heuristics. For example, outliers, repeated IDs, negative amounts, future dates, and similar categories may be legitimate. Configure thresholds and review examples. Quality score is completeness only: `100 × non-missing cells / all cells`; it is not a correctness score.
 
-## Quality score
+## Export caveats
 
-The score is **completeness only**: `100 × non-missing cells / all cells`, rounded to an integer. It does not measure accuracy, validity, uniqueness, or business correctness. Zero-cell datasets score 0. A high score does not mean the data is perfect.
-
-## Export limitations
-
-- CSV is UTF-8 with BOM for broad spreadsheet compatibility.
-- Excel is `.xlsx`, with frozen header, filters, and readable column widths.
-- PDF includes a quality summary and up to 5,000 rows; tables with more than 12 columns are omitted for readability. Use CSV/Excel for full, machine-readable data.
-- Legacy `.xls` reading uses `xlrd`; workbook macros, formulas, and original formatting are not preserved in the exported dataset.
-
-## Privacy and deployment
-
-Files are held in Streamlit session memory and are not intentionally saved by the app or sent to external AI services. Public deployment behavior also depends on the hosting provider's infrastructure, logs, backups, and session settings. Avoid uploading confidential, personal, or regulated data to an untrusted deployment. This MVP has a 50 MB UI upload limit and is not designed as an enterprise security boundary.
+CSV preserves raw text and exports exact original bytes when no decision was applied. A changed CSV retains the source delimiter/line endings/encoding if detectable, but quoting may be regenerated. Excel output is a new `.xlsx` and does not preserve workbook formulas, macros, or formatting. PDF includes a summary and at most 5,000 rows/12 columns; CSV/Excel are the complete data exports.
 
 ## Tests
 
-```bash
-pytest -q
-```
+Run `pytest -q`. Regression coverage includes no-op byte-identical CSV export, approved blank-row removal, scoped changes, missing-token decisions, date formats/impossible dates, configurable range checks, conflicting identifiers, category-noise limits, upload and Excel export.
 
-The tests cover detection without mutation, approved transformations, duplicate removal, completeness scoring, CSV parsing, and Excel export.
+## Deployment
 
-## Deploy
-
-A simple public deployment can use Streamlit Community Cloud: connect this repository, set `app.py` as the entry point, and install packages from `requirements.txt`. Check the host's current privacy and resource limits before publishing. The repository is ready for that deployment flow; no deployment has been performed automatically.
+Connect this repository and `main` branch to Streamlit Community Cloud with `app.py` as the entry point. Commits to the connected branch normally trigger a redeploy; the public site changes only after the deployment succeeds. Check hosting logs/status if it remains unchanged. Public hosting has provider-specific logs/session policies; do not upload confidential data to an untrusted host.

@@ -3,130 +3,74 @@ from io import BytesIO
 import pandas as pd
 import pytest
 
-from datasathi.core import apply_action, profile_dataset, quality_score
-from datasathi.io import csv_bytes, excel_bytes, export_csv, parsed_copy, read_uploaded
-
+from datasathi.core import apply_action,profile_dataset,quality_score
+from datasathi.io import csv_bytes,excel_bytes,export_csv,parsed_copy,read_uploaded
 
 class Upload:
-    def __init__(self, name, data):
-        self.name = name
-        self.data = data
-    def getvalue(self):
-        return self.data
+    def __init__(self,name,data):self.name=name;self.data=data
+    def getvalue(self):return self.data
 
+def raw_read(data):return pd.read_csv(BytesIO(data),dtype=str,keep_default_na=False,na_filter=False,skip_blank_lines=False)
+def changes(before,after):
+    return {(r,c) for r in before.index.intersection(after.index) for c in before.columns.intersection(after.columns) if str(before.at[r,c])!=str(after.at[r,c])}
 
-def read_raw_csv(raw: bytes) -> pd.DataFrame:
-    return pd.read_csv(BytesIO(raw), dtype=str, keep_default_na=False, na_filter=False, skip_blank_lines=False)
+def test_profile_is_read_only_and_detects_basics():
+    df=pd.DataFrame({"name":[" Ava ","Bob","Bob"],"age":["20","","30"]});before=df.copy(deep=True)
+    kinds={x["kind"] for x in profile_dataset(df)}
+    assert {"missing","duplicates","whitespace"}.issubset(kinds);pd.testing.assert_frame_equal(df,before)
 
+def test_no_decision_csv_is_exact_original_bytes():
+    raw=b"id,amount,note\r\n0,4625,N/A\r\n,,\r\n2,1,?\r\n"
+    original=read_uploaded(Upload("orders.csv",raw))
+    assert original.iloc[0].tolist()==["0","4625","N/A"]
+    assert export_csv(raw,original,original.copy(),"orders.csv")==raw
 
-def changed_coordinates(before: pd.DataFrame, after: pd.DataFrame) -> set[tuple[int, str]]:
-    changed = set()
-    for idx in before.index.intersection(after.index):
-        for col in before.columns.intersection(after.columns):
-            if str(before.at[idx, col]) != str(after.at[idx, col]):
-                changed.add((idx, col))
-    return changed
+def test_only_approved_empty_row_is_removed_and_other_values_stay_identical():
+    raw=b"id,amount,note\r\n0,4625,N/A\r\n,,\r\n2,1,?\r\n"
+    original=read_uploaded(Upload("orders.csv",raw));finding=next(x for x in profile_dataset(original) if x["kind"]=="empty_rows")
+    cleaned,_=apply_action(original,finding,"Remove affected rows");output=export_csv(raw,original,cleaned,"orders.csv");expected=original.drop(index=finding["rows"]).reset_index(drop=True)
+    pd.testing.assert_frame_equal(raw_read(output),expected);assert len(raw_read(output))==len(original)-1
 
+def test_each_action_changes_only_its_finding_cells():
+    df=pd.DataFrame({"text":[" A ","keep"],"amount":["1",""]})
+    out,_=apply_action(df,{"kind":"whitespace","rows":[0],"column":"text"},"Trim spaces");assert changes(df,out)=={(0,"text")}
+    out,_=apply_action(df,{"kind":"missing","rows":[1],"column":"amount"},"Enter custom value","5");assert changes(df,out)=={(1,"amount")}
+    out,_=apply_action(df,{"kind":"missing_token","rows":[0],"column":"text","metadata":{"token":"a"}},"Convert token to blank");assert changes(df,out)==set()
+    token_df=pd.DataFrame({"value":["NA","keep"]});out,_=apply_action(token_df,{"kind":"missing_token","rows":[0],"column":"value","metadata":{"token":"na"}},"Convert token to blank");assert changes(token_df,out)=={(0,"value")}
 
-def test_profile_detects_missing_duplicates_and_whitespace_without_mutating():
-    frame = pd.DataFrame({"name": [" Ava ", "Bob", "Bob"], "age": ["20", "", "30"]})
-    before = frame.copy(deep=True)
-    findings = profile_dataset(parsed_copy(frame))
-    kinds = {item["kind"] for item in findings}
-    assert "missing" in kinds
-    assert "duplicates" in kinds
-    assert "whitespace" in kinds
-    pd.testing.assert_frame_equal(frame, before)
+def test_blank_row_is_one_finding_and_missing_columns_exclude_it():
+    df=pd.DataFrame({"a":["","1"],"b":["","2"]});issues=profile_dataset(df)
+    assert sum(i["kind"]=="empty_rows" for i in issues)==1
+    assert not any(i["kind"]=="missing" for i in issues)
 
+def test_date_formats_and_impossible_dates_are_counted():
+    df=pd.DataFrame({"order_date":["2026-02-01","02/03/2026","31-Feb-26","March 04, 2026","13-01-2026"]})
+    issues=profile_dataset(df);mixed=next(i for i in issues if i["kind"]=="date_formats");invalid=next(i for i in issues if i["kind"]=="invalid_dates")
+    assert sum(mixed["metadata"]["format_counts"].values())==4;assert len(invalid["rows"])==1
 
-def test_approved_fill_isolated_from_original():
-    frame = pd.DataFrame({"amount": ["10", "", "30"]})
-    finding = next(i for i in profile_dataset(parsed_copy(frame)) if i["kind"] == "missing")
-    cleaned, changed = apply_action(frame, finding, "Fill with median")
-    assert cleaned["amount"].tolist() == ["10", "20.0", "30"]
-    assert changed == 1
-    assert frame.loc[1, "amount"] == ""
+def test_configured_age_quantity_price_ranges():
+    df=pd.DataFrame({"age":["0","101","25"],"quantity":["0","-2","4"],"unit_price":["10","9999999","20"]})
+    issues=profile_dataset(df,{"max_age":90,"min_quantity":1,"max_price":1000})
+    assert len(next(i for i in issues if i["id"]=="numeric-range-0")["rows"])==2
+    assert len(next(i for i in issues if i["id"]=="numeric-range-1")["rows"])==2
+    assert len(next(i for i in issues if i["id"]=="numeric-range-2")["rows"])==1
 
+def test_conflicting_duplicate_ids_are_review_only():
+    df=pd.DataFrame({"order_id":["1","1"],"amount":["10","11"]});issues=profile_dataset(df)
+    conflict=next(i for i in issues if i["kind"]=="conflicting_id");assert "Remove affected rows" not in conflict["actions"]
 
-def test_remove_duplicate_rows():
-    frame = pd.DataFrame({"id": ["1", "1"], "value": ["x", "x"]})
-    finding = next(i for i in profile_dataset(parsed_copy(frame)) if i["kind"] == "duplicates")
-    cleaned, _ = apply_action(frame, finding, "Remove affected rows")
-    assert len(cleaned) == 1
-    assert len(frame) == 2
-
+def test_category_noise_restrictions_and_minority_case_counts():
+    df=pd.DataFrame({"Category":["Electronics"]*8+["ELECTRONICS"]*2,"email":["alice@example.com","alcie@example.com"]*5})
+    issues=profile_dataset(df);case=next(i for i in issues if i["kind"]=="case")
+    assert case["count"]==2;assert not any(i["kind"]=="similar_categories" and i["column"]=="email" for i in issues)
 
 def test_quality_score_is_completeness_only():
-    assert quality_score(pd.DataFrame({"a": [1, None], "b": [3, 4]})) == 75
-    assert quality_score(pd.DataFrame()) == 0
+    assert quality_score(pd.DataFrame({"a":["1","NA"],"b":["3","4"]}))==75
+    assert quality_score(pd.DataFrame())==0
 
-
-def test_upload_keeps_csv_cells_as_raw_strings_and_blank_records():
-    raw = b"id,amount,note\r\n0,4625,N/A\r\n,,\r\n2,1,?\r\n"
-    frame = read_uploaded(Upload("test.csv", raw))
-    assert frame.iloc[0].tolist() == ["0", "4625", "N/A"]
-    assert frame.iloc[1].tolist() == ["", "", ""]
-    assert frame.iloc[2].tolist() == ["2", "1", "?"]
-
-
-def test_zero_decisions_export_is_byte_for_byte_identical():
-    raw = b"id,amount,note\r\n0,4625,N/A\r\n,,\r\n2,1,?\r\n"
-    original = read_uploaded(Upload("orders.csv", raw))
-    cleaned = original.copy(deep=True)
-    assert export_csv(raw, original, cleaned, "orders.csv") == raw
-
-
-def test_only_approved_empty_row_removal_changes_the_row_set():
-    raw = b"id,amount,note\r\n0,4625,N/A\r\n,,\r\n2,1,?\r\n"
-    original = read_uploaded(Upload("orders.csv", raw))
-    parsed = parsed_copy(original)
-    finding = next(i for i in profile_dataset(parsed) if i["kind"] == "empty_rows")
-    cleaned, changed = apply_action(original, finding, "Remove affected rows")
-    exported = export_csv(raw, original, cleaned, "orders.csv")
-    reread = read_raw_csv(exported)
-    expected = original.drop(index=finding["rows"]).reset_index(drop=True)
-    pd.testing.assert_frame_equal(reread.reset_index(drop=True), expected)
-    assert changed == 0
-    assert len(reread) == len(original) - 1
-    assert reread.iloc[0].tolist() == ["0", "4625", "N/A"]
-    assert reread.iloc[1].tolist() == ["2", "1", "?"]
-
-
-def test_each_action_changes_only_its_target_cell_or_row():
-    frame = pd.DataFrame({"text": [" A ", "keep", "untouched"], "amount": ["1", "", "9"]})
-    trim_finding = {"rows": [0], "column": "text"}
-    trimmed, _ = apply_action(frame, trim_finding, "Trim spaces")
-    assert changed_coordinates(frame, trimmed) == {(0, "text")}
-
-    fill_finding = {"rows": [1], "column": "amount"}
-    filled, _ = apply_action(frame, fill_finding, "Enter custom value", "5")
-    assert changed_coordinates(frame, filled) == {(1, "amount")}
-
-    case_frame = pd.DataFrame({"category": ["north", "South", "unchanged"]})
-    lower, _ = apply_action(case_frame, {"rows": [0], "column": "category"}, "Convert to lowercase")
-    assert changed_coordinates(case_frame, lower) == {(0, "category")}
-
-    number_frame = pd.DataFrame({"amount": ["1,200", "keep", "40"]})
-    converted, _ = apply_action(number_frame, {"rows": [0], "column": "amount"}, "Convert parseable values to numbers")
-    assert changed_coordinates(number_frame, converted) == {(0, "amount")}
-    assert converted.loc[1, "amount"] == "keep"
-    assert converted.loc[2, "amount"] == "40"
-
-    row_frame = pd.DataFrame({"a": ["x", "", "z"], "b": ["1", "", "3"]})
-    removed, _ = apply_action(row_frame, {"rows": [1], "column": None}, "Remove affected rows")
-    assert removed.index.tolist() == [0, 2]
-    pd.testing.assert_frame_equal(row_frame, pd.DataFrame({"a": ["x", "", "z"], "b": ["1", "", "3"]}))
-
-
-def test_upload_csv_and_excel_export():
-    frame = read_uploaded(Upload("test.csv", b"name,value\nA,1\n"))
-    assert frame.to_dict("records") == [{"name": "A", "value": "1"}]
-    assert b"name" in csv_bytes(frame)
-    xlsx = excel_bytes(frame)
-    reread = pd.read_excel(BytesIO(xlsx), dtype=str, keep_default_na=False)
-    assert reread.equals(frame)
-
+def test_csv_upload_excel_export_roundtrip():
+    frame=read_uploaded(Upload("test.csv",b"name,value\nA,1\n"));assert frame.to_dict("records")==[{"name":"A","value":"1"}]
+    xlsx=excel_bytes(frame);loaded=pd.read_excel(BytesIO(xlsx),dtype=str,keep_default_na=False);assert loaded.equals(frame)
 
 def test_empty_upload_rejected():
-    with pytest.raises(ValueError, match="empty"):
-        read_uploaded(Upload("empty.csv", b""))
+    with pytest.raises(ValueError,match="empty"):read_uploaded(Upload("empty.csv",b""))

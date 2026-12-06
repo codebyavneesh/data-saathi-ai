@@ -1,28 +1,34 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from datetime import datetime
 from difflib import SequenceMatcher
-from typing import Any
 import re
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
-
-DEFAULT_MISSING_TOKENS = {"", "na", "n/a", "nan", "none", "null"}
+MISSING_TOKENS = ("", "-", "?", "na", "n/a", "null", "none", "nan")
+DATE_FORMATS = (
+    ("YYYY-MM-DD", re.compile(r"^\d{4}-\d{1,2}-\d{1,2}$"), ("%Y-%m-%d",)),
+    ("DD/MM/YYYY", re.compile(r"^\d{1,2}/\d{1,2}/\d{4}$"), ("%d/%m/%Y",)),
+    ("DD-Mon-YY", re.compile(r"^\d{1,2}-[A-Za-z]{3}-\d{2,4}$"), ("%d-%b-%y", "%d-%b-%Y")),
+    ("Month DD, YYYY", re.compile(r"^[A-Za-z]+\s+\d{1,2},\s*\d{4}$"), ("%B %d, %Y", "%b %d, %Y")),
+    ("MM-DD-YYYY", re.compile(r"^\d{1,2}-\d{1,2}-\d{4}$"), ("%m-%d-%Y",)),
+)
 
 
 def _finding(issue_id: str, kind: str, title: str, column: str | None, rows: list[Any],
              total_rows: int, severity: str, explanation: str, actions: list[str],
-             examples: list[dict[str, Any]] | None = None, uncertainty: str = "") -> dict[str, Any]:
+             examples: list[dict[str, Any]] | None = None, uncertainty: str = "",
+             metadata: dict[str, Any] | None = None) -> dict[str, Any]:
     unique_rows = list(dict.fromkeys(rows))
     count = len(unique_rows)
-    return {
-        "id": issue_id, "kind": kind, "title": title, "column": column,
-        "rows": unique_rows, "count": count,
-        "percent": (count / total_rows * 100) if total_rows else 0.0,
-        "severity": severity, "explanation": explanation, "actions": actions,
-        "examples": examples or [], "uncertainty": uncertainty,
-    }
+    return {"id": issue_id, "kind": kind, "title": title, "column": column, "rows": unique_rows,
+            "count": count, "percent": (count / total_rows * 100) if total_rows else 0.0,
+            "severity": severity, "explanation": explanation, "actions": actions,
+            "examples": examples or [], "uncertainty": uncertainty, "metadata": metadata or {}}
 
 
 def _examples(df: pd.DataFrame, rows: list[Any], column: Any | None = None, limit: int = 5) -> list[dict[str, Any]]:
@@ -35,279 +41,398 @@ def _examples(df: pd.DataFrame, rows: list[Any], column: Any | None = None, limi
     return view.head(limit).where(pd.notna(view), None).to_dict(orient="records")
 
 
-def _missing_mask(series: pd.Series) -> pd.Series:
-    """Treat standard CSV NA spellings as missing for analysis, never in the raw copy."""
-    token_mask = series.astype("string").str.strip().str.casefold().isin(DEFAULT_MISSING_TOKENS)
-    return series.isna() | token_mask.fillna(False)
+def _token(value: Any) -> str:
+    return "" if pd.isna(value) else str(value).strip().casefold()
 
 
-def profile_dataset(df: pd.DataFrame) -> list[dict[str, Any]]:
-    """Rule-based quality checks. Findings are hypotheses; this function never mutates df."""
+def _is_missing(value: Any) -> bool:
+    return _token(value) in MISSING_TOKENS
+
+
+def _parse_date(value: Any) -> tuple[datetime | None, str | None]:
+    text = str(value).strip()
+    for name, pattern, formats in DATE_FORMATS:
+        if pattern.fullmatch(text):
+            for fmt in formats:
+                try:
+                    return datetime.strptime(text, fmt), name
+                except ValueError:
+                    pass
+            return None, name
+    return None, None
+
+
+def _index_column(name: Any) -> bool:
+    return bool(re.match(r"^(Unnamed:\s*\d+|index|row_?number)$", str(name).strip(), re.I))
+
+
+def _text_column_kind(name: Any) -> str:
+    label = str(name).lower()
+    if re.search(r"email|e-mail", label): return "email"
+    if re.search(r"(^|[_\s-])(id|key|identifier)([_\s-]|$)", label) or label in {"id", "order_id", "customer_id", "user_id"}: return "id"
+    if re.search(r"name|address|description|comment|note|phone|mobile|telephone", label): return "free_text"
+    return "categorical"
+
+
+def _number(value: Any) -> float | None:
+    """Parse common number strings; do not silently repair ambiguous letter-O values."""
+    text = str(value).strip()
+    text = re.sub(r"^(Rs\.?|INR)\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*(/-|₹|\$|€|£)$", "", text)
+    text = text.replace(",", "").replace("₹", "").replace("$", "").replace("€", "").replace("£", "")
+    try:
+        value = float(text)
+        return value if np.isfinite(value) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def profile_dataset(df: pd.DataFrame, config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Inspect raw string data. Findings are hypotheses and never mutate the input."""
+    config = config or {}
+    max_age = float(config.get("max_age", 100))
+    min_quantity = float(config.get("min_quantity", 1))
+    max_price = float(config.get("max_price", 1_000_000))
+    checks_enabled = bool(config.get("cross_column_checks", False))
     findings: list[dict[str, Any]] = []
-    if len(df.columns) == 0:
-        return [_finding("no-columns", "informational", "No columns found", None, [], len(df), "Critical",
-                         "The uploaded sheet has no columns to analyse.", ["Skip"])]
     total = len(df)
+    if not len(df.columns):
+        return [_finding("no-columns", "informational", "No columns found", None, [], total, "Critical", "The sheet has no columns to analyse.", ["Skip"])]
     if total == 0:
-        findings.append(_finding("no-rows", "informational", "No data rows", None, [], total, "Informational",
-                                 "This sheet contains column headers but no data rows.", ["Skip"]))
-        return findings
+        return [_finding("no-rows", "informational", "No data rows", None, [], total, "Informational", "The sheet contains headers but no records.", ["Skip"])]
 
-    row_missing = df.apply(_missing_mask)
-    blank_row_mask = row_missing.all(axis=1)
-    blank_rows = df.index[blank_row_mask].tolist()
+    tokens_by_column: dict[Any, dict[str, list[Any]]] = defaultdict(lambda: defaultdict(list))
+    blank_rows: list[Any] = []
+    for idx, row in df.iterrows():
+        if all(_token(value) == "" for value in row.tolist()):
+            blank_rows.append(idx)
     if blank_rows:
-        findings.append(_finding("empty-rows", "empty_rows", "Entirely empty rows", None, blank_rows, total,
-                                 "Low", "Rows with no values are usually accidental separators, but may be intentional layout.",
+        findings.append(_finding("empty-rows", "empty_rows", "Entirely empty rows", None, blank_rows, total, "Low",
+                                 "Rows contain no visible values. Only these rows will be removed if approved.",
                                  ["Remove affected rows", "Skip"], _examples(df, blank_rows)))
 
-    dup_mask = df.duplicated(keep="first") & ~blank_row_mask
-    dup_rows = df.index[dup_mask].tolist()
-    if dup_rows:
-        findings.append(_finding("duplicate-rows", "duplicates", "Completely duplicated rows", None, dup_rows, total,
-                                 "Medium", "Rows match all columns of an earlier row. Repeated transactions can be legitimate; verify before removing.",
-                                 ["Remove affected rows", "Skip"], _examples(df, dup_rows)))
+    nonblank_row_indices = [idx for idx in df.index if idx not in set(blank_rows)]
+    # Candidates are separated by token and column so the user approves each normalization explicitly.
+    for col_pos, column in enumerate(df.columns):
+        label = str(column)
+        series = df[column]
+        for idx, value in series.items():
+            token = _token(value)
+            if token in MISSING_TOKENS and idx not in blank_rows:
+                tokens_by_column[column][token].append(idx)
+        for token, rows in tokens_by_column[column].items():
+            visible = "whitespace-only" if token == "" else str(df.at[rows[0], column])
+            findings.append(_finding(f"missing-token-{col_pos}-{token or 'blank'}", "missing_token",
+                                     f"Possible missing token in {label}: {visible!r}", label, rows, total, "Medium",
+                                     f"Found {len(rows):,} occurrence(s) of token {visible!r}. It may be a valid literal value; approve converting only these cells to blank.",
+                                     ["Convert token to blank", "Skip"], _examples(df, rows, column),
+                                     "This is a candidate only; it is not normalized unless approved.", {"token": token}))
 
-    for pos, column in enumerate(df.columns):
-        series = df.iloc[:, pos]
-        label = str(column) if str(column).strip() else f"Unnamed column {pos + 1}"
-        key = f"c{pos}"
-        missing_mask = _missing_mask(series) & ~blank_row_mask
-        missing_rows = df.index[missing_mask].tolist()
-        if len(missing_rows) == total - len(blank_rows) and missing_rows:
-            findings.append(_finding(f"empty-col-{key}", "empty_column", f"Entirely empty column: {label}", label,
-                                     missing_rows, total, "Low", "Every non-empty row is blank or missing in this column.",
-                                     ["Remove column", "Skip"], _examples(df, missing_rows, column)))
-        elif missing_rows:
-            pct = len(missing_rows) / max(1, total - len(blank_rows)) * 100
-            findings.append(_finding(f"missing-{key}", "missing", f"Missing values: {label}", label,
-                                     missing_rows, total, "High" if pct >= 30 else "Medium",
-                                     f"{len(missing_rows):,} of {total - len(blank_rows):,} non-empty rows ({pct:.1f}%) are missing this value. Filling values can introduce assumptions.",
+        blank_cells = [idx for idx in nonblank_row_indices if _token(df.at[idx, column]) == ""]
+        if blank_cells:
+            findings.append(_finding(f"blank-cell-{col_pos}", "missing", f"Blank cells: {label}", label, blank_cells, total, "Medium",
+                                     f"{len(blank_cells):,} non-empty rows have no value in this column.",
                                      ["Fill with mean", "Fill with median", "Fill with mode", "Enter custom value", "Remove affected rows", "Skip"],
-                                     _examples(df, missing_rows, column)))
+                                     _examples(df, blank_cells, column)))
 
-        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
-            texts = series.dropna().astype(str)
-            texts = texts[~texts.index.isin(blank_rows)]
-            stripped = texts.str.strip()
-            whitespace_idx = texts.index[texts != stripped].tolist()
-            if whitespace_idx:
-                findings.append(_finding(f"whitespace-{key}", "whitespace", f"Leading/trailing spaces: {label}", label,
-                                         whitespace_idx, total, "Low", "Text values contain whitespace at their edges; trimming may merge distinct categories.",
-                                         ["Trim spaces", "Skip"], _examples(df, whitespace_idx, column)))
-            extra_idx = texts.index[texts.str.contains(r"\s{2,}", regex=True)].tolist()
-            if extra_idx:
-                findings.append(_finding(f"internal-space-{key}", "extra_spaces", f"Repeated internal spaces: {label}", label,
-                                         extra_idx, total, "Low", "Some values contain multiple consecutive spaces.",
-                                         ["Normalize repeated spaces", "Skip"], _examples(df, extra_idx, column)))
-            empty_idx = series.index[series.notna() & (series.astype(str).str.strip() == "") & ~blank_row_mask].tolist()
-            if empty_idx:
-                findings.append(_finding(f"empty-text-{key}", "empty_text", f"Empty text strings: {label}", label,
-                                         empty_idx, total, "Low", "Empty strings are not always interpreted as missing values.",
-                                         ["Convert to missing value", "Skip"], _examples(df, empty_idx, column)))
-            clean_text = stripped.dropna()
-            folded = {}
-            for value in clean_text.unique():
-                folded.setdefault(value.casefold(), set()).add(value)
-            case_values = {v for group in folded.values() if len(group) > 1 for v in group}
-            case_idx = texts.index[texts.isin(case_values)].tolist()
-            if case_idx:
-                findings.append(_finding(f"case-{key}", "case", f"Capitalization differs: {label}", label,
-                                         case_idx, total, "Low", "Values differ only by capitalization. Standardizing can change proper nouns or codes.",
-                                         ["Convert to lowercase", "Convert to Title Case", "Skip"], _examples(df, case_idx, column)))
-            categories = list(pd.unique(stripped.dropna()))
-            near_pairs = []
-            if 1 < len(categories) <= 150:
-                for i, left in enumerate(categories):
-                    for right in categories[i + 1:]:
-                        if len(left) >= 4 and len(right) >= 4 and left.casefold() != right.casefold() and SequenceMatcher(None, left.casefold(), right.casefold()).ratio() >= 0.88:
-                            near_pairs.append((left, right))
-            if near_pairs:
-                affected = texts.index[texts.isin({v for pair in near_pairs for v in pair})].tolist()
-                details = "; ".join(f"{a} ↔ {b}" for a, b in near_pairs[:5])
-                findings.append(_finding(f"similar-category-{key}", "similar_categories", f"Similar category labels: {label}", label,
-                                         affected, total, "Informational", f"Possible spelling variants: {details}. Similarity is only a suggestion.",
-                                         ["Skip"], _examples(df, affected, column), "Review values manually; no automatic replacement is offered."))
-
-            nonblank = ~_missing_mask(series) & ~blank_row_mask
-            parsed_num = pd.to_numeric(series.astype(str).str.replace(r"[$€£,\s]", "", regex=True), errors="coerce")
-            valid_num = int(parsed_num[nonblank].notna().sum())
-            nonblank_count = int(nonblank.sum())
-            if nonblank_count >= 2 and valid_num / nonblank_count >= 0.7 and valid_num < nonblank_count:
-                currency_rows = df.index[nonblank & series.astype(str).str.contains(r"[$€£]", regex=True)].tolist()
-                if currency_rows:
-                    findings.append(_finding(f"currency-{key}", "currency", f"Currency symbols in numeric text: {label}", label,
-                                             currency_rows, total, "Medium", "Currency-formatted strings can be difficult to calculate consistently. Currency and scale should be confirmed.",
-                                             ["Remove currency symbols and convert to number", "Skip"], _examples(df, currency_rows, column),
-                                             "Conversion removes symbols; it does not infer or convert currencies."))
-                else:
-                    convertible = df.index[nonblank & parsed_num.notna()].tolist()
-                    findings.append(_finding(f"numeric-text-{key}", "numeric_text", f"Numbers stored as text: {label}", label,
-                                             convertible, total, "Medium", f"{valid_num:,} of {nonblank_count:,} nonblank values parse as numbers; conversion will touch only these parseable cells.",
-                                             ["Convert parseable values to numbers", "Skip"], _examples(df, convertible, column)))
-
-            date_parse = pd.to_datetime(series, errors="coerce", format="mixed")
-            date_count = int(date_parse[nonblank].notna().sum())
-            if nonblank_count >= 2 and date_count / nonblank_count >= 0.7 and date_count < nonblank_count:
-                convertible_dates = df.index[nonblank & date_parse.notna()].tolist()
-                findings.append(_finding(f"date-text-{key}", "date_text", f"Possible inconsistent dates: {label}", label,
-                                         convertible_dates, total, "Medium", f"{date_count:,} nonblank values parse as dates while others do not. Conversion will touch only parseable cells.",
-                                         ["Convert parseable values to dates", "Skip"], _examples(df, convertible_dates, column),
-                                         "Date parsing can be ambiguous (for example, day/month versus month/day). Inspect the preview."))
-            if re.search(r"email|e-mail", label, re.I):
-                email_mask = nonblank & ~series.astype(str).str.match(r"^[^\s@]+@[^\s@]+\.[^\s@]+$", na=False)
-                invalid = df.index[email_mask].tolist()
-                if invalid:
-                    findings.append(_finding(f"email-{key}", "validation", f"Email format review: {label}", label, invalid, total,
-                                             "Medium", "Values do not match a simple email pattern. This does not verify that an address exists.",
-                                             ["Skip"], _examples(df, invalid, column), "Validation is format-only; do not treat as proof of deliverability."))
-            if re.search(r"phone|mobile|telephone", label, re.I):
-                phone_mask = nonblank & ~series.astype(str).str.match(r"^[+()\d.\-\s]{7,}$", na=False)
-                invalid = df.index[phone_mask].tolist()
-                if invalid:
-                    findings.append(_finding(f"phone-{key}", "validation", f"Phone format review: {label}", label, invalid, total,
-                                             "Informational", "Values contain characters outside a basic phone-number pattern; country-specific formats vary.",
-                                             ["Skip"], _examples(df, invalid, column), "No region-specific phone number validation is performed."))
-
-        if pd.api.types.is_numeric_dtype(series):
-            values = pd.to_numeric(series, errors="coerce")
-            nonnull = values.dropna()
-            if len(nonnull) and nonnull.nunique() == 1:
-                findings.append(_finding(f"constant-{key}", "constant", f"Constant column: {label}", label,
-                                         nonnull.index.tolist(), total, "Informational", "All observed nonmissing values are identical.", ["Skip"], _examples(df, nonnull.index.tolist(), column)))
-            if len(nonnull) and (nonnull == 0).all():
-                findings.append(_finding(f"zero-{key}", "zero_column", f"All-zero column: {label}", label,
-                                         nonnull.index.tolist(), total, "Low", "Every nonmissing value is zero.", ["Remove column", "Skip"], _examples(df, nonnull.index.tolist(), column)))
-            if len(nonnull) >= 4:
-                q1, q3 = nonnull.quantile([.25, .75])
-                spread = q3 - q1
-                if spread > 0:
-                    mask = (values < q1 - 1.5 * spread) | (values > q3 + 1.5 * spread)
-                    outliers = df.index[mask.fillna(False)].tolist()
-                    if outliers:
-                        findings.append(_finding(f"outlier-{key}", "outlier", f"Potential statistical outliers: {label}", label,
-                                                 outliers, total, "Informational", f"{len(outliers):,} values are outside the 1.5×IQR range. They may be valid observations.",
-                                                 ["Replace with missing", "Cap at IQR bounds", "Skip"], _examples(df, outliers, column),
-                                                 "Anomaly detection is not a judgment of correctness; negative values may be valid."))
-            if re.search(r"age|quantity|count|price|amount|revenue|salary|income|balance", str(column), re.I):
-                negatives = df.index[values < 0].tolist()
-                if negatives:
-                    findings.append(_finding(f"negative-{key}", "negative", f"Negative values to review: {label}", label,
-                                             negatives, total, "Informational", "Negative values may be valid (for example, refunds, debt, or account balances). Review context.",
-                                             ["Replace with missing", "Skip"], _examples(df, negatives, column), "No values are changed automatically."))
+    dup_columns = [column for column in df.columns if not _index_column(column)]
+    if dup_columns:
+        duplicate_mask = df.loc[nonblank_row_indices, dup_columns].duplicated(keep="first")
+        duplicate_rows = df.loc[nonblank_row_indices].index[duplicate_mask].tolist()
+        if duplicate_rows:
+            findings.append(_finding("duplicate-rows", "duplicates", "Exact duplicate rows (index columns ignored)", None,
+                                     duplicate_rows, total, "Medium", f"{len(duplicate_rows):,} rows repeat all non-index columns. Verify repeated transactions before removal.",
+                                     ["Remove affected rows", "Skip"], _examples(df, duplicate_rows)))
 
     for pos, column in enumerate(df.columns):
         label = str(column)
-        if re.search(r"(^|[_\s-])(id|key|identifier)$", label, re.I) or label.lower() in {"id", "customer_id", "order_id", "user_id"}:
-            nonnull = ~_missing_mask(df[column])
-            dup_mask = df[column].duplicated(keep=False) & nonnull
-            rows = df.index[dup_mask].tolist()
-            if rows:
-                findings.append(_finding(f"duplicate-id-{pos}", "duplicate_id", f"Repeated identifier values: {label}", label, rows,
-                                         total, "High", "Identifier-like values repeat. This may indicate duplicate entities, or the column may not be a unique key.",
-                                         ["Skip"], _examples(df, rows, column), "No rows are removed because identifier semantics are uncertain."))
+        values = df[column].astype(str)
+        live_rows = [idx for idx in nonblank_row_indices if not _is_missing(df.at[idx, column])]
+        if not live_rows:
+            continue
+        live_values = values.loc[live_rows]
+        # Constant columns include string-valued columns and are informational, not destructive.
+        if live_values.nunique(dropna=False) == 1:
+            findings.append(_finding(f"constant-{pos}", "constant", f"Constant column: {label}", label, live_rows, total,
+                                     "Informational", f"All {len(live_rows):,} observed values are {live_values.iloc[0]!r}.", ["Skip"], _examples(df, live_rows[:5], column)))
+
+        text_kind = _text_column_kind(label)
+        is_textish = not all(_number(df.at[idx, column]) is not None for idx in live_rows)
+        if is_textish:
+            trim_rows = [idx for idx in live_rows if str(df.at[idx, column]) != str(df.at[idx, column]).strip()]
+            if trim_rows:
+                findings.append(_finding(f"whitespace-{pos}", "whitespace", f"Leading/trailing spaces: {label}", label,
+                                         trim_rows, total, "Low", "Text has edge spaces; trimming may merge distinct categories.", ["Trim spaces", "Skip"], _examples(df, trim_rows, column)))
+            repeated_rows = [idx for idx in live_rows if re.search(r"\s{2,}", str(df.at[idx, column]))]
+            if repeated_rows:
+                findings.append(_finding(f"extra-spaces-{pos}", "extra_spaces", f"Repeated internal spaces: {label}", label,
+                                         repeated_rows, total, "Low", "Text contains repeated whitespace; approving normalizes repeated spaces in these rows.", ["Normalize repeated spaces", "Skip"], _examples(df, repeated_rows, column)))
+            # Count only minority spellings within casefold groups and explain the variants.
+            groups: dict[str, list[Any]] = defaultdict(list)
+            for idx in live_rows:
+                groups[str(df.at[idx, column]).strip().casefold()].append(idx)
+            case_rows, group_notes = [], []
+            for rows in groups.values():
+                variants = Counter(str(df.at[idx, column]).strip() for idx in rows)
+                if len(variants) > 1:
+                    majority = max(variants.values())
+                    for variant, count in variants.items():
+                        group_notes.append(f"{variant} ({count})")
+                        if count < majority:
+                            case_rows.extend(idx for idx in rows if str(df.at[idx, column]).strip() == variant)
+            if case_rows:
+                findings.append(_finding(f"case-{pos}", "case", f"Capitalization variants: {label}", label, case_rows, total, "Low",
+                                         "Minority variants only are counted. Variants: " + "; ".join(group_notes[:12]),
+                                         ["Convert to lowercase", "Convert to Title Case", "Skip"], _examples(df, case_rows, column)))
+            categories = list(pd.unique([str(df.at[idx, column]).strip() for idx in live_rows]))
+            if text_kind == "categorical" and 1 < len(categories) <= 30 and len(live_rows) >= 5:
+                pairs = []
+                for i, left in enumerate(categories):
+                    for right in categories[i + 1:]:
+                        if min(len(left), len(right)) >= 4 and SequenceMatcher(None, left.casefold(), right.casefold()).ratio() >= .88:
+                            pairs.append((left, right))
+                if pairs:
+                    affected_values = {item for pair in pairs for item in pair}
+                    affected = [idx for idx in live_rows if str(df.at[idx, column]).strip() in affected_values]
+                    findings.append(_finding(f"similar-category-{pos}", "similar_categories", f"Similar category labels: {label}", label,
+                                             affected, total, "Informational", "Possible variants: " + "; ".join(f"{a} ↔ {b}" for a,b in pairs[:8]),
+                                             ["Skip"], _examples(df, affected, column), "Similarity is a hint only; no automatic replacement is offered."))
+
+            suspicious = [idx for idx in live_rows if re.search(r"Ã.|Â.|â€™|â€œ|â€", str(df.at[idx, column]))]
+            if suspicious:
+                findings.append(_finding(f"mojibake-{pos}", "encoding_noise", f"Possible encoding noise: {label}", label, suspicious,
+                                         total, "Medium", "Text contains common mojibake markers such as 'Ã©'. Do not repair without verifying the source encoding.",
+                                         ["Skip"], _examples(df, suspicious, column), "No automatic encoding repair is offered."))
+
+        # Number-like text, currency formatting, and common suspicious numeric entries.
+        parsed = {idx: _number(df.at[idx, column]) for idx in live_rows}
+        parsed_count = sum(value is not None for value in parsed.values())
+        currency_rows = [idx for idx in live_rows if re.search(r"Rs\.?|INR|₹|[$€£]|/-", str(df.at[idx, column]), re.I)]
+        bad_numeric_look = [idx for idx in live_rows if re.search(r"\d", str(df.at[idx, column])) and re.search(r"[oO]", str(df.at[idx, column])) and text_kind != "free_text"]
+        if currency_rows:
+            findings.append(_finding(f"currency-{pos}", "currency", f"Currency-formatted numeric text: {label}", label, currency_rows,
+                                     total, "Medium", "Currency strings detected (for example Rs. 450 or 1,299/-). Conversion removes formatting only; it does not convert currency.",
+                                     ["Convert parseable values to numbers", "Skip"], _examples(df, currency_rows, column)))
+        elif parsed_count and parsed_count < len(live_rows) and parsed_count / len(live_rows) >= .5:
+            text_rows = [idx for idx in live_rows if parsed[idx] is not None]
+            findings.append(_finding(f"numeric-text-{pos}", "numeric_text", f"Numbers stored as text: {label}", label, text_rows,
+                                     total, "Medium", f"{parsed_count} of {len(live_rows)} values parse as numbers. Approving converts only these parseable cells.",
+                                     ["Convert parseable values to numbers", "Skip"], _examples(df, text_rows, column)))
+        if bad_numeric_look:
+            findings.append(_finding(f"numeric-ambiguous-{pos}", "invalid_numeric", f"Ambiguous numeric values: {label}", label, bad_numeric_look,
+                                     total, "Medium", "Values contain digit/letter mixtures such as '1,2OO'. They are not auto-corrected because O/0 intent is ambiguous.",
+                                     ["Replace with blank", "Skip"], _examples(df, bad_numeric_look, column)))
+
+        lower = label.lower()
+        is_age = "age" in lower
+        is_qty = any(term in lower for term in ("quantity", "qty"))
+        is_price = any(term in lower for term in ("price", "amount", "total", "cost", "revenue"))
+        numeric_rows = [idx for idx, value in parsed.items() if value is not None]
+        invalid = []
+        for idx in numeric_rows:
+            value = parsed[idx]
+            if (is_age and (value <= 0 or value > max_age)) or (is_qty and value < min_quantity) or (is_price and abs(value) > max_price):
+                invalid.append(idx)
+        if invalid:
+            rules = []
+            if is_age: rules.append(f"age must be > 0 and ≤ {max_age:g}")
+            if is_qty: rules.append(f"quantity must be ≥ {min_quantity:g}")
+            if is_price: rules.append(f"absolute value must be ≤ {max_price:g}")
+            findings.append(_finding(f"numeric-range-{pos}", "invalid_numeric", f"Numeric values outside configured range: {label}", label, invalid,
+                                     total, "High", "Configured check: " + "; ".join(rules) + ". Confirm business rules before changing these values.",
+                                     ["Replace with blank", "Skip"], _examples(df, invalid, column)))
+
+        # Per-value date format classification, including impossible calendar dates.
+        date_named = bool(re.search(r"date|time", lower))
+        parsed_dates: dict[Any, datetime] = {}
+        format_counts: Counter[str] = Counter()
+        invalid_dates: list[Any] = []
+        for idx in live_rows:
+            parsed_date, fmt = _parse_date(df.at[idx, column])
+            if fmt:
+                if parsed_date is None: invalid_dates.append(idx)
+                else:
+                    parsed_dates[idx] = parsed_date
+                    format_counts[fmt] += 1
+        if date_named and (format_counts or invalid_dates):
+            valid_date_rows = list(parsed_dates)
+            if len(format_counts) > 1 or any(fmt != "YYYY-MM-DD" for fmt in format_counts):
+                detail = ", ".join(f"{fmt}: {count}" for fmt, count in format_counts.items())
+                findings.append(_finding(f"date-formats-{pos}", "date_formats", f"Mixed / non-ISO date formats: {label}", label, valid_date_rows,
+                                         total, "Medium", f"Recognized date formats: {detail}. Normalization changes only recognized date values to YYYY-MM-DD.",
+                                         ["Normalize recognized dates to ISO", "Skip"], _examples(df, valid_date_rows, column),
+                                         "Numeric dates can be ambiguous; verify DD/MM versus MM/DD meaning.", {"format_counts": dict(format_counts)}))
+            if invalid_dates:
+                findings.append(_finding(f"invalid-dates-{pos}", "invalid_dates", f"Impossible or invalid dates: {label}", label, invalid_dates,
+                                         total, "High", f"{len(invalid_dates)} values match a known date pattern but are not valid calendar dates.",
+                                         ["Replace with blank", "Skip"], _examples(df, invalid_dates, column)))
+            future = [idx for idx, value in parsed_dates.items() if value.date() > datetime.now().date()]
+            if future:
+                findings.append(_finding(f"future-dates-{pos}", "future_dates", f"Future dates to review: {label}", label, future,
+                                         total, "Informational", "Future dates can be valid for scheduled orders; review before changing.", ["Skip"], _examples(df, future, column)))
+
+        if re.search(r"email|e-mail", lower):
+            invalid_email = [idx for idx in live_rows if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", str(df.at[idx,column]).strip())]
+            if invalid_email:
+                findings.append(_finding(f"email-{pos}", "validation", f"Email format review: {label}", label, invalid_email, total,
+                                         "Medium", "These values fail a simple address pattern; this does not verify address existence.", ["Skip"], _examples(df, invalid_email, column)))
+        if re.search(r"phone|mobile|telephone", lower):
+            invalid_phone = [idx for idx in live_rows if not re.fullmatch(r"[+()\d.\-\s]{7,}", str(df.at[idx,column]).strip())]
+            if invalid_phone:
+                findings.append(_finding(f"phone-{pos}", "validation", f"Phone format review: {label}", label, invalid_phone, total,
+                                         "Informational", "These values do not match a basic phone pattern; country-specific formats vary.", ["Skip"], _examples(df, invalid_phone, column)))
+
+        # Statistical outliers are warnings, not errors.
+        if len(numeric_rows) >= 4:
+            numeric_series = pd.Series({idx: parsed[idx] for idx in numeric_rows}, dtype=float)
+            q1, q3 = numeric_series.quantile([.25,.75]); spread = q3-q1
+            if spread > 0:
+                outlier_rows = numeric_series.index[(numeric_series < q1-1.5*spread) | (numeric_series > q3+1.5*spread)].tolist()
+                if outlier_rows:
+                    findings.append(_finding(f"outlier-{pos}", "outlier", f"Potential statistical outliers: {label}", label, outlier_rows, total,
+                                             "Informational", f"{len(outlier_rows)} values fall outside 1.5×IQR; unusual values may still be correct.",
+                                             ["Replace with blank", "Cap at IQR bounds", "Skip"], _examples(df, outlier_rows, column), "No automatic correction is performed."))
+
+    # Duplicate identifiers are divided into identical records and conflicting records.
+    for pos, column in enumerate(df.columns):
+        label = str(column)
+        if not re.search(r"(^|[_\s-])(id|key|identifier)$", label, re.I) and label.lower() not in {"id", "order_id", "customer_id", "user_id"}:
+            continue
+        groups: dict[str, list[Any]] = defaultdict(list)
+        for idx in nonblank_row_indices:
+            value = str(df.at[idx, column]).strip()
+            if value and value.casefold() not in MISSING_TOKENS: groups[value].append(idx)
+        repeated = [idx for rows in groups.values() if len(rows)>1 for idx in rows]
+        conflicting, same = [], []
+        for rows in groups.values():
+            if len(rows)<2: continue
+            signatures = {tuple(str(df.at[idx,c]) for c in df.columns if c != column and not _index_column(c)) for idx in rows}
+            (conflicting if len(signatures)>1 else same).extend(rows)
+        if repeated:
+            findings.append(_finding(f"duplicate-id-{pos}", "duplicate_id", f"Repeated identifier values: {label}", label, repeated,
+                                     total, "High", f"{len(repeated)} rows share identifier values. Duplicate ID alone does not establish which row is correct.",
+                                     ["Skip"], _examples(df, repeated), "No automatic row deletion is offered."))
+        if conflicting:
+            findings.append(_finding(f"conflicting-id-{pos}", "conflicting_id", f"Conflicting records share IDs: {label}", label, conflicting,
+                                     total, "High", "The same identifier has different non-ID fields. Compare these rows and resolve manually; there is no blind drop action.",
+                                     ["Skip"], _examples(df, conflicting), "Resolve the source-of-truth record outside this automatic action system."))
+
+    if checks_enabled:
+        columns_lower = {str(c).lower(): c for c in df.columns}
+        order_col = next((c for c in df.columns if "order" in str(c).lower() and "date" in str(c).lower()), None)
+        delivery_col = next((c for c in df.columns if any(k in str(c).lower() for k in ("delivery", "deliver", "ship")) and "date" in str(c).lower()), None)
+        if order_col is not None and delivery_col is not None:
+            bad = []
+            for idx in df.index:
+                order_date, _ = _parse_date(df.at[idx, order_col]); delivery_date, _ = _parse_date(df.at[idx, delivery_col])
+                if order_date and delivery_date and delivery_date < order_date: bad.append(idx)
+            if bad:
+                findings.append(_finding("delivery-before-order", "cross_column", "Delivery date before order date", f"{order_col} / {delivery_col}", bad, total,
+                                         "High", "Delivery precedes order in these rows. Confirm date formats and business meaning.", ["Skip"], _examples(df,bad)))
+        qty_col = next((c for c in df.columns if re.search(r"quantity|qty",str(c),re.I)),None)
+        unit_col = next((c for c in df.columns if re.search(r"unit.?price|price.?per.?unit",str(c),re.I)),None)
+        total_col = next((c for c in df.columns if re.search(r"(^|[_\s])total($|[_\s])|order.?total|line.?total",str(c),re.I)),None)
+        if qty_col is not None and unit_col is not None and total_col is not None:
+            bad=[]
+            for idx in df.index:
+                q,p,t=(_number(df.at[idx,c]) for c in (qty_col,unit_col,total_col))
+                if q is not None and p is not None and t is not None and not np.isclose(q*p,t,rtol=.01,atol=.01): bad.append(idx)
+            if bad:
+                findings.append(_finding("total-mismatch", "total_mismatch", "Total differs from quantity × unit price", f"{qty_col} / {unit_col} / {total_col}", bad,total,
+                                         "Medium", "Calculated line total differs by more than 1% or 0.01. Discounts, tax, shipping, or rounding may explain the difference.",
+                                         ["Set total to quantity × unit price", "Skip"], _examples(df,bad), "This check does not account for tax, discount, shipping, or currency."))
     return findings
 
 
 def quality_score(df: pd.DataFrame) -> int:
-    """Transparent completeness score: 100 × nonmissing cells / all cells; not overall correctness."""
+    """Completeness only: 100 × non-missing cells / all cells; not a correctness score."""
     cells = int(df.shape[0] * df.shape[1])
-    if cells == 0:
-        return 0
-    missing = int(df.isna().sum().sum())
+    if cells == 0: return 0
+    missing = sum(_is_missing(value) for value in df.to_numpy().ravel())
     return max(0, min(100, round(100 * (cells - missing) / cells)))
 
 
-def _as_missing_for_calculation(series: pd.Series) -> pd.Series:
-    values = series.copy()
-    return values.mask(_missing_mask(values))
+def _parse_numeric(value: Any) -> float | None:
+    text = re.sub(r"^(Rs\.?|INR)\s*", "", str(value).strip(), flags=re.I)
+    text = re.sub(r"\s*(/-|₹|\$|€|£)$", "", text)
+    text = re.sub(r"[,₹$€£\s]", "", text)
+    try:
+        result = float(text)
+        return result if np.isfinite(result) else None
+    except (TypeError, ValueError): return None
 
 
 def apply_action(df: pd.DataFrame, finding: dict[str, Any], action: str, custom_value: str = "") -> tuple[pd.DataFrame, int]:
-    """Apply one approved action to its listed rows/cells and return a copied frame plus cell-change count."""
-    result = df.copy(deep=True)
-    rows = [idx for idx in finding.get("rows", []) if idx in result.index]
-    column = finding.get("column")
-    before = result.copy(deep=True)
-    if action in ("Skip", "Leave unchanged", ""):
-        return result, 0
-    if action == "Remove affected rows":
-        result = result.drop(index=rows)
-    elif action == "Remove column" and column in result.columns:
-        result = result.drop(columns=[column])
-    elif column in result.columns and action in ("Fill with mean", "Fill with median", "Fill with mode", "Enter custom value"):
-        source = _as_missing_for_calculation(result[column])
-        if action in ("Fill with mean", "Fill with median"):
-            numeric = pd.to_numeric(source, errors="coerce")
-            if numeric.notna().any():
-                fill_value = numeric.mean() if action == "Fill with mean" else numeric.median()
+    """Pure transformation: apply a selected action only to finding rows/cells; return copy and change count."""
+    result=df.copy(deep=True); before=df.copy(deep=True)
+    rows=[idx for idx in finding.get("rows",[]) if idx in result.index]
+    column=finding.get("column"); kind=finding.get("kind")
+    if action in ("Skip","Leave unchanged",""): return result,0
+    if action == "Remove affected rows": result=result.drop(index=rows)
+    elif action == "Remove column" and column in result.columns: result=result.drop(columns=[column])
+    elif action == "Convert token to blank" and column in result.columns:
+        token=finding.get("metadata",{}).get("token","")
+        for idx in rows:
+            if _token(result.at[idx,column]) == token: result.at[idx,column]=""
+    elif action in ("Fill with mean","Fill with median","Fill with mode","Enter custom value") and column in result.columns:
+        vals=pd.Series([_parse_numeric(v) for v in result[column]],index=result.index,dtype="float64")
+        if action in ("Fill with mean","Fill with median"):
+            valid=vals.dropna()
+            if not valid.empty:
+                fill=valid.mean() if action=="Fill with mean" else valid.median()
                 for idx in rows:
-                    if _missing_mask(pd.Series([result.at[idx, column]])).iloc[0]:
-                        result.at[idx, column] = str(fill_value)
-        elif action == "Fill with mode":
-            modes = source.dropna().mode()
+                    if _is_missing(result.at[idx,column]): result.at[idx,column]=str(fill)
+        elif action=="Fill with mode":
+            present=[result.at[idx,column] for idx in result.index if not _is_missing(result.at[idx,column])]
+            modes=pd.Series(present,dtype="object").mode()
             if not modes.empty:
                 for idx in rows:
-                    if _missing_mask(pd.Series([result.at[idx, column]])).iloc[0]:
-                        result.at[idx, column] = str(modes.iloc[0])
+                    if _is_missing(result.at[idx,column]): result.at[idx,column]=str(modes.iloc[0])
         else:
             for idx in rows:
-                if _missing_mask(pd.Series([result.at[idx, column]])).iloc[0]:
-                    result.at[idx, column] = custom_value
-    elif action == "Trim spaces" and column in result.columns:
+                if _is_missing(result.at[idx,column]): result.at[idx,column]=custom_value
+    elif action in ("Trim spaces","Normalize repeated spaces","Convert to lowercase","Convert to Title Case") and column in result.columns:
         for idx in rows:
-            value = result.at[idx, column]
-            result.at[idx, column] = value.strip() if isinstance(value, str) else value
-    elif action == "Normalize repeated spaces" and column in result.columns:
-        for idx in rows:
-            value = result.at[idx, column]
-            result.at[idx, column] = re.sub(r"\s{2,}", " ", value) if isinstance(value, str) else value
-    elif action == "Convert to missing value" and column in result.columns:
-        for idx in rows:
-            result.at[idx, column] = np.nan
-    elif action in ("Convert to lowercase", "Convert to Title Case") and column in result.columns:
-        for idx in rows:
-            value = result.at[idx, column]
-            if isinstance(value, str):
-                result.at[idx, column] = value.lower() if action == "Convert to lowercase" else value.title()
-    elif action in ("Convert parseable values to numbers", "Remove currency symbols and convert to number") and column in result.columns:
-        for idx in rows:
-            value = result.at[idx, column]
-            if pd.notna(value):
-                cleaned_value = re.sub(r"[$€£,\s]", "", str(value))
-                parsed = pd.to_numeric(cleaned_value, errors="coerce")
-                if pd.notna(parsed):
-                    result.at[idx, column] = str(parsed)
-    elif action == "Convert parseable values to dates" and column in result.columns:
-        for idx in rows:
-            value = result.at[idx, column]
-            parsed = pd.to_datetime(value, errors="coerce", format="mixed")
-            if pd.notna(parsed):
-                result.at[idx, column] = parsed.isoformat()
-    elif action in ("Replace with missing", "Replace outliers with blank") and column in result.columns:
-        for idx in rows:
-            result.at[idx, column] = np.nan
-    elif action in ("Cap at IQR bounds", "Cap outliers at 1.5×IQR limits") and column in result.columns:
-        numeric = pd.to_numeric(result[column], errors="coerce")
-        q1, q3 = numeric.quantile([.25, .75])
-        spread = q3 - q1
-        if pd.notna(spread):
-            low, high = q1 - 1.5 * spread, q3 + 1.5 * spread
+            value=result.at[idx,column]
+            if action=="Trim spaces": result.at[idx,column]=str(value).strip()
+            elif action=="Normalize repeated spaces": result.at[idx,column]=re.sub(r"\s{2,}"," ",str(value))
+            elif action=="Convert to lowercase": result.at[idx,column]=str(value).lower()
+            else: result.at[idx,column]=str(value).title()
+    elif action=="Convert to missing value" and column in result.columns:
+        for idx in rows: result.at[idx,column]=""
+    elif action in ("Convert parseable values to numbers","Normalize recognized dates to ISO") and column in result.columns:
+        if action=="Convert parseable values to numbers":
             for idx in rows:
-                value = pd.to_numeric(pd.Series([result.at[idx, column]]), errors="coerce").iloc[0]
-                if pd.notna(value):
-                    capped = min(max(value, low), high)
-                    if capped != value:
-                        result.at[idx, column] = str(capped)
+                parsed=_parse_numeric(result.at[idx,column])
+                if parsed is not None: result.at[idx,column]=str(int(parsed)) if parsed.is_integer() else str(parsed)
+        else:
+            for idx in rows:
+                parsed,_=_parse_date(result.at[idx,column])
+                if parsed: result.at[idx,column]=parsed.strftime("%Y-%m-%d")
+    elif action=="Replace with blank" and column in result.columns:
+        for idx in rows: result.at[idx,column]=""
+    elif action=="Cap at IQR bounds" and column in result.columns:
+        numeric=pd.Series({idx:_parse_numeric(result.at[idx,column]) for idx in result.index}).dropna()
+        if len(numeric)>=4:
+            q1,q3=numeric.quantile([.25,.75]); spread=q3-q1
+            for idx in rows:
+                val=_parse_numeric(result.at[idx,column])
+                if val is not None:
+                    clipped=min(max(val,q1-1.5*spread),q3+1.5*spread)
+                    if clipped != val: result.at[idx,column]=str(int(clipped)) if float(clipped).is_integer() else str(clipped)
+    elif action=="Set total to quantity × unit price" and kind=="total_mismatch":
+        columns=str(finding.get("column") or "").split(" / ")
+        if len(columns)==3 and all(c in result.columns for c in columns):
+            qcol,pcol,tcol=columns
+            for idx in rows:
+                q,p=_parse_numeric(result.at[idx,qcol]),_parse_numeric(result.at[idx,pcol])
+                if q is not None and p is not None:
+                    val=q*p; result.at[idx,tcol]=str(int(val)) if val.is_integer() else str(val)
 
-    common_rows = before.index.intersection(result.index)
-    common_columns = before.columns.intersection(result.columns)
-    changed = 0
+    common_rows=before.index.intersection(result.index); common_cols=before.columns.intersection(result.columns)
+    changed=0
     for idx in common_rows:
-        for col in common_columns:
-            left, right = before.at[idx, col], result.at[idx, col]
-            left_missing = pd.isna(left)
-            right_missing = pd.isna(right)
-            if left_missing != right_missing or (not left_missing and str(left) != str(right)):
-                changed += 1
-    return result, changed
+        for col in common_cols:
+            left,right=before.at[idx,col],result.at[idx,col]
+            if _is_missing(left) != _is_missing(right) or (not _is_missing(left) and str(left)!=str(right)): changed+=1
+    return result,changed
